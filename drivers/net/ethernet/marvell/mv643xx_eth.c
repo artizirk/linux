@@ -511,107 +511,148 @@ static void txq_maybe_wake(struct tx_queue *txq)
 	}
 }
 
+static inline void rx_desc_read_meta(const struct rx_desc *rx_desc,
+				     u32 *cmd_sts, u16 *byte_cnt)
+{
+	u64 meta = READ_ONCE(*(const u64 *)rx_desc);
+
+#if defined(__LITTLE_ENDIAN)
+	*cmd_sts = (u32)meta;
+	*byte_cnt = (u16)(meta >> 48);
+#else
+	*byte_cnt = (u16)(meta >> 48);
+	*cmd_sts = (u32)meta;
+#endif
+}
+
 static int rxq_process(struct rx_queue *rxq, int budget)
 {
 	struct mv643xx_eth_private *mp = rxq_to_mp(rxq);
 	struct net_device_stats *stats = &mp->dev->stats;
-	int rx;
+	unsigned long rx_bytes = 0;
+	u32 cmd_sts;
+	u16 byte_cnt;
+	int rx = 0;
 
-	rx = 0;
-	while (rx < budget && rxq->rx_desc_count) {
-		struct rx_desc *rx_desc;
-		unsigned int cmd_sts;
+	if (!budget || !rxq->rx_desc_count)
+		goto out;
+
+	rx_desc_read_meta(&rxq->rx_desc_area[rxq->rx_curr_desc],
+			  &cmd_sts, &byte_cnt);
+	if (cmd_sts & BUFFER_OWNED_BY_DMA)
+		goto out;
+
+	while (1) {
 		struct sk_buff *skb;
 		struct page *page;
 		unsigned int buf_off;
-		u16 byte_cnt;
+		u32 next_cmd_sts = BUFFER_OWNED_BY_DMA;
+		u16 next_byte_cnt = 0;
+		int curr = rxq->rx_curr_desc;
 
-		rx_desc = &rxq->rx_desc_area[rxq->rx_curr_desc];
-
-		cmd_sts = rx_desc->cmd_sts;
-		if (cmd_sts & BUFFER_OWNED_BY_DMA)
-			break;
 		rmb();
-		byte_cnt = rx_desc->byte_cnt;
 
-		page = rxq->rx_page[rxq->rx_curr_desc];
-		rxq->rx_page[rxq->rx_curr_desc] = NULL;
-		buf_off = rxq->rx_off[rxq->rx_curr_desc];
-		rxq->rx_off[rxq->rx_curr_desc] = 0;
+		page = rxq->rx_page[curr];
+		rxq->rx_page[curr] = NULL;
+		buf_off = rxq->rx_off[curr];
+		rxq->rx_off[curr] = 0;
 
-		rxq->rx_curr_desc++;
-		if (rxq->rx_curr_desc == rxq->rx_ring_size)
-			rxq->rx_curr_desc = 0;
+		curr++;
+		if (curr == rxq->rx_ring_size)
+			curr = 0;
+		rxq->rx_curr_desc = curr;
 
 		rxq->rx_desc_count--;
 		rx++;
 
-		mp->work_rx_refill |= 1 << rxq->index;
+		/*
+		 * Note that the descriptor byte count includes 2 dummy bytes
+		 * automatically inserted by the hardware at the start of the
+		 * packet (which we don't count), and a 4 byte CRC at the end
+		 * of the packet (which we do count).
+		 */
+		rx_bytes += byte_cnt - 2;
 
 		/*
-		 * Update statistics.
-		 *
-		 * Note that the descriptor byte count includes 2 dummy
-		 * bytes automatically inserted by the hardware at the
-		 * start of the packet (which we don't count), and a 4
-		 * byte CRC at the end of the packet (which we do count).
+		 * Peek the next descriptor before running GRO on the current
+		 * packet.  Only prefetch the next packet's headers once the
+		 * hardware has cleared BUFFER_OWNED_BY_DMA (and when post-DMA
+		 * CPU sync is not needed) so we never touch DMA-owned buffers.
 		 */
-		stats->rx_packets++;
-		stats->rx_bytes += byte_cnt - 2;
+		if (rx < budget && rxq->rx_desc_count) {
+			rx_desc_read_meta(&rxq->rx_desc_area[curr],
+					  &next_cmd_sts, &next_byte_cnt);
+			if (!(next_cmd_sts & BUFFER_OWNED_BY_DMA) &&
+			    !mp->rx_sync_for_cpu) {
+				void *next_hdr = page_address(rxq->rx_page[curr]) +
+						 rxq->rx_off[curr] + 2;
+
+				prefetch(next_hdr);
+				prefetch(next_hdr + 32);
+			}
+		}
 
 		/*
 		 * In case we received a packet without first / last bits
 		 * on, or the error summary bit is set, the packet needs
 		 * to be dropped.
 		 */
-		if ((cmd_sts & (RX_FIRST_DESC | RX_LAST_DESC | ERROR_SUMMARY))
-			!= (RX_FIRST_DESC | RX_LAST_DESC) || byte_cnt < 6)
-			goto err;
-
-		if (mp->rx_sync_for_cpu)
-			page_pool_dma_sync_for_cpu(rxq->page_pool, page,
-						   buf_off, byte_cnt);
-		prefetch(page_address(page) + buf_off + 2);
-
-		/*
-		 * Attach the page_pool fragment directly to the NAPI GRO skb
-		 * so merged segments reuse napi->skb without per-packet
-		 * sk_buff/skb_shared_info allocation and zeroing.  The
-		 * hardware prepends 2 dummy bytes and appends a 4-byte FCS.
-		 */
-		skb = napi_get_frags(&mp->napi);
-		if (unlikely(!skb)) {
+		if (unlikely((cmd_sts & (RX_FIRST_DESC | RX_LAST_DESC | ERROR_SUMMARY))
+			     != (RX_FIRST_DESC | RX_LAST_DESC) || byte_cnt < 6)) {
 			stats->rx_dropped++;
+
+			if ((cmd_sts & (RX_FIRST_DESC | RX_LAST_DESC)) !=
+			    (RX_FIRST_DESC | RX_LAST_DESC)) {
+				if (net_ratelimit())
+					netdev_err(mp->dev,
+						   "received packet spanning multiple descriptors\n");
+			}
+
+			if (cmd_sts & ERROR_SUMMARY)
+				stats->rx_errors++;
+
 			page_pool_put_full_page(rxq->page_pool, page, true);
-			continue;
+		} else {
+			if (mp->rx_sync_for_cpu)
+				page_pool_dma_sync_for_cpu(rxq->page_pool, page,
+							   buf_off, byte_cnt);
+
+			/*
+			 * Attach the page_pool fragment directly to the NAPI
+			 * GRO skb so merged segments reuse napi->skb without
+			 * per-packet sk_buff/skb_shared_info allocation and
+			 * zeroing.  The hardware prepends 2 dummy bytes and
+			 * appends a 4-byte FCS.
+			 */
+			skb = napi_get_frags(&mp->napi);
+			if (unlikely(!skb)) {
+				stats->rx_dropped++;
+				page_pool_put_full_page(rxq->page_pool, page, true);
+			} else {
+				skb_mark_for_recycle(skb);
+				skb_add_rx_frag(skb, 0, page, buf_off + 2,
+						byte_cnt - 2 - 4,
+						mp->rx_frag_size);
+
+				if (cmd_sts & LAYER_4_CHECKSUM_OK)
+					skb->ip_summed = CHECKSUM_UNNECESSARY;
+
+				napi_gro_frags(&mp->napi);
+			}
 		}
-		skb_mark_for_recycle(skb);
-		skb_add_rx_frag(skb, 0, page, buf_off + 2, byte_cnt - 2 - 4,
-				mp->rx_frag_size);
 
-		if (cmd_sts & LAYER_4_CHECKSUM_OK)
-			skb->ip_summed = CHECKSUM_UNNECESSARY;
+		if (next_cmd_sts & BUFFER_OWNED_BY_DMA)
+			break;
 
-		napi_gro_frags(&mp->napi);
-
-		continue;
-
-err:
-		stats->rx_dropped++;
-
-		if ((cmd_sts & (RX_FIRST_DESC | RX_LAST_DESC)) !=
-			(RX_FIRST_DESC | RX_LAST_DESC)) {
-			if (net_ratelimit())
-				netdev_err(mp->dev,
-					   "received packet spanning multiple descriptors\n");
-		}
-
-		if (cmd_sts & ERROR_SUMMARY)
-			stats->rx_errors++;
-
-		page_pool_put_full_page(rxq->page_pool, page, true);
+		cmd_sts = next_cmd_sts;
+		byte_cnt = next_byte_cnt;
 	}
 
+	mp->work_rx_refill |= 1 << rxq->index;
+	stats->rx_packets += rx;
+	stats->rx_bytes += rx_bytes;
+
+out:
 	if (rx < budget)
 		mp->work_rx &= ~(1 << rxq->index);
 
