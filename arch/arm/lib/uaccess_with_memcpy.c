@@ -19,6 +19,106 @@
 #include <asm/current.h>
 #include <asm/page.h>
 
+#if !defined(CONFIG_SMP) && !defined(CONFIG_PREEMPTION) && !defined(CONFIG_HIGHMEM)
+/*
+ * On UP without kernel preemption and without HIGHMEM, no other CPU or task
+ * can modify current->mm's page tables while we check the PTE and run
+ * __memcpy()/__memset().  Avoiding mmap_read_lock() and pte_offset_map_lock()
+ * removes per-fragment locking overhead while preserving exact fault handling
+ * via __put_user() when a page is missing or read-only.
+ */
+static inline int
+pin_page_for_write_up(const void __user *_addr)
+{
+	unsigned long addr = (unsigned long)_addr;
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *pte;
+
+	pgd = pgd_offset(current->mm, addr);
+	if (unlikely(pgd_none(*pgd) || pgd_bad(*pgd)))
+		return 0;
+
+	p4d = p4d_offset(pgd, addr);
+	if (unlikely(p4d_none(*p4d) || p4d_bad(*p4d)))
+		return 0;
+
+	pud = pud_offset(p4d, addr);
+	if (unlikely(pud_none(*pud) || pud_bad(*pud)))
+		return 0;
+
+	pmd = pmd_offset(pud, addr);
+	if (unlikely(pmd_none(*pmd)))
+		return 0;
+
+	if (unlikely(pmd_leaf(*pmd)))
+		return !pmd_hugewillfault(*pmd);
+
+	if (unlikely(pmd_bad(*pmd)))
+		return 0;
+
+	pte = pte_offset_kernel(pmd, addr);
+	return pte_present(*pte) && pte_young(*pte) &&
+	       pte_write(*pte) && pte_dirty(*pte);
+}
+
+static unsigned long noinline
+__copy_to_user_memcpy(void __user *to, const void *from, unsigned long n)
+{
+	unsigned long ua_flags;
+
+	while (n) {
+		int tocopy;
+
+		while (unlikely(!pin_page_for_write_up(to))) {
+			if (__put_user(0, (char __user *)to))
+				return n;
+		}
+
+		tocopy = (~(unsigned long)to & ~PAGE_MASK) + 1;
+		if (tocopy > n)
+			tocopy = n;
+
+		ua_flags = uaccess_save_and_enable();
+		__memcpy((void *)to, from, tocopy);
+		uaccess_restore(ua_flags);
+		to += tocopy;
+		from += tocopy;
+		n -= tocopy;
+	}
+
+	return n;
+}
+
+static unsigned long noinline
+__clear_user_memset(void __user *addr, unsigned long n)
+{
+	unsigned long ua_flags;
+
+	while (n) {
+		int tocopy;
+
+		while (unlikely(!pin_page_for_write_up(addr))) {
+			if (__put_user(0, (char __user *)addr))
+				return n;
+		}
+
+		tocopy = (~(unsigned long)addr & ~PAGE_MASK) + 1;
+		if (tocopy > n)
+			tocopy = n;
+
+		ua_flags = uaccess_save_and_enable();
+		__memset((void *)addr, 0, tocopy);
+		uaccess_restore(ua_flags);
+		addr += tocopy;
+		n -= tocopy;
+	}
+
+	return n;
+}
+#else
 static int
 pin_page_for_write(const void __user *_addr, pte_t **ptep, spinlock_t **ptlp)
 {
@@ -137,27 +237,6 @@ out:
 	return n;
 }
 
-unsigned long
-arm_copy_to_user(void __user *to, const void *from, unsigned long n)
-{
-	/*
-	 * This test is stubbed out of the main function above to keep
-	 * the overhead for small copies low by avoiding a large
-	 * register dump on the stack just to reload them right away.
-	 * With frame pointer disabled, tail call optimization kicks in
-	 * as well making this test almost invisible.
-	 */
-	if (n < 64) {
-		unsigned long ua_flags = uaccess_save_and_enable();
-		n = __copy_to_user_std(to, from, n);
-		uaccess_restore(ua_flags);
-	} else {
-		n = __copy_to_user_memcpy(uaccess_mask_range_ptr(to, n),
-					  from, n);
-	}
-	return n;
-}
-	
 static unsigned long noinline
 __clear_user_memset(void __user *addr, unsigned long n)
 {
@@ -194,6 +273,28 @@ __clear_user_memset(void __user *addr, unsigned long n)
 	mmap_read_unlock(current->mm);
 
 out:
+	return n;
+}
+#endif
+
+unsigned long
+arm_copy_to_user(void __user *to, const void *from, unsigned long n)
+{
+	/*
+	 * This test is stubbed out of the main function above to keep
+	 * the overhead for small copies low by avoiding a large
+	 * register dump on the stack just to reload them right away.
+	 * With frame pointer disabled, tail call optimization kicks in
+	 * as well making this test almost invisible.
+	 */
+	if (n < 64) {
+		unsigned long ua_flags = uaccess_save_and_enable();
+		n = __copy_to_user_std(to, from, n);
+		uaccess_restore(ua_flags);
+	} else {
+		n = __copy_to_user_memcpy(uaccess_mask_range_ptr(to, n),
+					  from, n);
+	}
 	return n;
 }
 
