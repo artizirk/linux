@@ -2326,18 +2326,18 @@ static int mv643xx_eth_poll(struct napi_struct *napi, int budget)
 		queue_mask = 1 << queue;
 
 		work_tbd = budget - work_done;
-		if (work_tbd > 16)
-			work_tbd = 16;
 
 		if (mp->work_tx_end & queue_mask) {
 			txq_kick(mp->txq + queue);
 		} else if (mp->work_tx & queue_mask) {
-			work_done += txq_reclaim(mp->txq + queue, work_tbd, 0);
+			txq_reclaim(mp->txq + queue, work_tbd, 0);
 			txq_maybe_wake(mp->txq + queue);
 		} else if (mp->work_rx & queue_mask) {
 			work_done += rxq_process(mp->rxq + queue, work_tbd);
+			if (!mp->oom)
+				rxq_refill(mp->rxq + queue, INT_MAX);
 		} else if (!mp->oom && (mp->work_rx_refill & queue_mask)) {
-			work_done += rxq_refill(mp->rxq + queue, work_tbd);
+			rxq_refill(mp->rxq + queue, work_tbd);
 		} else {
 			BUG();
 		}
