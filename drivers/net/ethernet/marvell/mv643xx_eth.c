@@ -53,6 +53,9 @@
 #include <linux/of_net.h>
 #include <linux/of_mdio.h>
 #include <net/page_pool/helpers.h>
+#ifdef CONFIG_ARM
+#include <asm/outercache.h>
+#endif
 
 static char mv643xx_eth_driver_name[] = "mv643xx_eth";
 static char mv643xx_eth_driver_version[] = "1.4";
@@ -153,14 +156,14 @@ static char mv643xx_eth_driver_version[] = "1.4";
  */
 #if defined(__BIG_ENDIAN)
 #define PORT_SDMA_CONFIG_DEFAULT_VALUE		\
-		(RX_BURST_SIZE_4_64BIT	|	\
-		 TX_BURST_SIZE_4_64BIT)
+		(RX_BURST_SIZE_16_64BIT	|	\
+		 TX_BURST_SIZE_16_64BIT)
 #elif defined(__LITTLE_ENDIAN)
 #define PORT_SDMA_CONFIG_DEFAULT_VALUE		\
-		(RX_BURST_SIZE_4_64BIT	|	\
+		(RX_BURST_SIZE_16_64BIT	|	\
 		 BLM_RX_NO_SWAP		|	\
 		 BLM_TX_NO_SWAP		|	\
-		 TX_BURST_SIZE_4_64BIT)
+		 TX_BURST_SIZE_16_64BIT)
 #else
 #error One of __BIG_ENDIAN or __LITTLE_ENDIAN must be defined
 #endif
@@ -391,6 +394,7 @@ struct mv643xx_eth_private {
 	int rx_buf_size;
 	unsigned int rx_frag_size;
 	unsigned int rx_page_order;
+	bool rx_sync_for_cpu;
 
 	/*
 	 * RX state.
@@ -528,6 +532,7 @@ static int rxq_process(struct rx_queue *rxq, int budget)
 		if (cmd_sts & BUFFER_OWNED_BY_DMA)
 			break;
 		rmb();
+		byte_cnt = rx_desc->byte_cnt;
 
 		page = rxq->rx_page[rxq->rx_curr_desc];
 		rxq->rx_page[rxq->rx_curr_desc] = NULL;
@@ -542,8 +547,6 @@ static int rxq_process(struct rx_queue *rxq, int budget)
 		rx++;
 
 		mp->work_rx_refill |= 1 << rxq->index;
-
-		byte_cnt = rx_desc->byte_cnt;
 
 		/*
 		 * Update statistics.
@@ -565,31 +568,31 @@ static int rxq_process(struct rx_queue *rxq, int budget)
 			!= (RX_FIRST_DESC | RX_LAST_DESC) || byte_cnt < 6)
 			goto err;
 
-		page_pool_dma_sync_for_cpu(rxq->page_pool, page, buf_off,
-					   byte_cnt);
+		if (mp->rx_sync_for_cpu)
+			page_pool_dma_sync_for_cpu(rxq->page_pool, page,
+						   buf_off, byte_cnt);
+		prefetch(page_address(page) + buf_off + 2);
 
 		/*
-		 * Build a page-backed skb around the page_pool buffer.  The
-		 * hardware prepends two dummy bytes for IP header alignment.
+		 * Attach the page_pool fragment directly to the NAPI GRO skb
+		 * so merged segments reuse napi->skb without per-packet
+		 * sk_buff/skb_shared_info allocation and zeroing.  The
+		 * hardware prepends 2 dummy bytes and appends a 4-byte FCS.
 		 */
-		skb = napi_build_skb(page_address(page) + buf_off,
-				     mp->rx_frag_size);
+		skb = napi_get_frags(&mp->napi);
 		if (unlikely(!skb)) {
 			stats->rx_dropped++;
 			page_pool_put_full_page(rxq->page_pool, page, true);
 			continue;
 		}
 		skb_mark_for_recycle(skb);
-		skb_reserve(skb, 2);
-
-		/* The -4 is for the CRC in the trailer of the received packet. */
-		skb_put(skb, byte_cnt - 2 - 4);
+		skb_add_rx_frag(skb, 0, page, buf_off + 2, byte_cnt - 2 - 4,
+				mp->rx_frag_size);
 
 		if (cmd_sts & LAYER_4_CHECKSUM_OK)
 			skb->ip_summed = CHECKSUM_UNNECESSARY;
-		skb->protocol = eth_type_trans(skb, mp->dev);
 
-		napi_gro_receive(&mp->napi, skb);
+		napi_gro_frags(&mp->napi);
 
 		continue;
 
@@ -2455,18 +2458,21 @@ static void mv643xx_eth_recalc_skb_size(struct mv643xx_eth_private *mp)
 	needed = (mp->dev->mtu + 36 + 7) & ~7;
 
 	/*
-	 * Each page_pool buffer is also a skb head, with the trailing
-	 * skb_shared_info kept inside it.  Pick the smallest power-of-two
-	 * chunk that fits both the maximum frame and the shared info.
-	 * For MTU 1500 this is 2 KiB, allowing two packets per page.
-	 * Larger MTUs use a full page (possibly high-order).
+	 * With napi_gro_frags(), skb_shared_info is not stored in the RX
+	 * buffer.  Keep 64 bytes of tail padding after the maximum frame so
+	 * CPU preload instructions (e.g. pld in memcpy) never touch cache
+	 * lines belonging to the next fragment in the same page.
+	 * For MTU 1500 this gives 1632-byte fragments (20 packets per 32 KiB
+	 * page).  Larger MTUs use a full high-order page per packet.
 	 */
-	frag_size = roundup_pow_of_two(SKB_HEAD_ALIGN(needed));
-	order = get_order(frag_size);
-	if (frag_size < PAGE_SIZE)
+	frag_size = ALIGN(needed + 64,
+			  max_t(unsigned int, dma_get_cache_alignment(), 32));
+	if (frag_size * 2 <= PAGE_SIZE) {
 		order = get_order(32768);
-	if (WARN_ON_ONCE(SKB_WITH_OVERHEAD(frag_size) < needed))
+	} else {
+		order = get_order(frag_size);
 		frag_size = PAGE_SIZE << order;
+	}
 
 	mp->rx_page_order = order;
 	mp->rx_frag_size = frag_size;
@@ -2999,6 +3005,11 @@ static void set_params(struct mv643xx_eth_private *mp,
 		mp->rx_ring_size = pd->rx_queue_size;
 	mp->rx_desc_sram_addr = pd->rx_sram_addr;
 	mp->rx_desc_sram_size = pd->rx_sram_size;
+#ifdef CONFIG_ARM
+	mp->rx_sync_for_cpu = !outer_cache.non_speculating;
+#else
+	mp->rx_sync_for_cpu = true;
+#endif
 
 	mp->rxq_count = pd->rx_queue_count ? : 1;
 
