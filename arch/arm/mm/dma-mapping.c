@@ -692,9 +692,12 @@ void arch_sync_dma_for_device(phys_addr_t paddr, size_t size,
 void arch_sync_dma_for_cpu(phys_addr_t paddr, size_t size,
 			   enum dma_data_direction dir)
 {
-	/* FIXME: non-speculating: not required */
-	/* in any case, don't bother invalidating if DMA to device */
-	if (dir != DMA_TO_DEVICE) {
+	/*
+	 * Non-speculating cores with outer prefetch disabled (e.g. Feroceon)
+	 * cannot pull DMA-owned lines into L1 or L2 while the device owns the
+	 * buffer, so post-DMA outer invalidation is redundant.
+	 */
+	if (dir != DMA_TO_DEVICE && !outer_cache.non_speculating) {
 		outer_inv_range(paddr, paddr + size);
 
 		dma_cache_maint_page(paddr, size, dir, dmac_unmap_area);
