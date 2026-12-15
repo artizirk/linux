@@ -52,6 +52,7 @@
 #include <linux/of_irq.h>
 #include <linux/of_net.h>
 #include <linux/of_mdio.h>
+#include <net/page_pool/helpers.h>
 
 static char mv643xx_eth_driver_name[] = "mv643xx_eth";
 static char mv643xx_eth_driver_version[] = "1.4";
@@ -170,7 +171,6 @@ static char mv643xx_eth_driver_version[] = "1.4";
  */
 #define DEFAULT_RX_QUEUE_SIZE	128
 #define DEFAULT_TX_QUEUE_SIZE	512
-#define SKB_DMA_REALIGN		((PAGE_SIZE - NET_SKB_PAD) % SMP_CACHE_BYTES)
 
 /* Max number of allowed TCP segments for software TSO */
 #define MV643XX_MAX_TSO_SEGS 100
@@ -334,7 +334,9 @@ struct rx_queue {
 	struct rx_desc *rx_desc_area;
 	dma_addr_t rx_desc_dma;
 	int rx_desc_area_size;
-	struct sk_buff **rx_skb;
+	struct page_pool *page_pool;
+	struct page **rx_page;
+	unsigned int *rx_off;
 };
 
 struct tx_queue {
@@ -386,7 +388,9 @@ struct mv643xx_eth_private {
 	u8 work_rx;
 	u8 work_rx_refill;
 
-	int skb_size;
+	int rx_buf_size;
+	unsigned int rx_frag_size;
+	unsigned int rx_page_order;
 
 	/*
 	 * RX state.
@@ -514,6 +518,8 @@ static int rxq_process(struct rx_queue *rxq, int budget)
 		struct rx_desc *rx_desc;
 		unsigned int cmd_sts;
 		struct sk_buff *skb;
+		struct page *page;
+		unsigned int buf_off;
 		u16 byte_cnt;
 
 		rx_desc = &rxq->rx_desc_area[rxq->rx_curr_desc];
@@ -523,15 +529,15 @@ static int rxq_process(struct rx_queue *rxq, int budget)
 			break;
 		rmb();
 
-		skb = rxq->rx_skb[rxq->rx_curr_desc];
-		rxq->rx_skb[rxq->rx_curr_desc] = NULL;
+		page = rxq->rx_page[rxq->rx_curr_desc];
+		rxq->rx_page[rxq->rx_curr_desc] = NULL;
+		buf_off = rxq->rx_off[rxq->rx_curr_desc];
+		rxq->rx_off[rxq->rx_curr_desc] = 0;
 
 		rxq->rx_curr_desc++;
 		if (rxq->rx_curr_desc == rxq->rx_ring_size)
 			rxq->rx_curr_desc = 0;
 
-		dma_unmap_single(mp->dev->dev.parent, rx_desc->buf_ptr,
-				 rx_desc->buf_size, DMA_FROM_DEVICE);
 		rxq->rx_desc_count--;
 		rx++;
 
@@ -556,13 +562,27 @@ static int rxq_process(struct rx_queue *rxq, int budget)
 		 * to be dropped.
 		 */
 		if ((cmd_sts & (RX_FIRST_DESC | RX_LAST_DESC | ERROR_SUMMARY))
-			!= (RX_FIRST_DESC | RX_LAST_DESC))
+			!= (RX_FIRST_DESC | RX_LAST_DESC) || byte_cnt < 6)
 			goto err;
 
+		page_pool_dma_sync_for_cpu(rxq->page_pool, page, buf_off,
+					   byte_cnt);
+
 		/*
-		 * The -4 is for the CRC in the trailer of the
-		 * received packet
+		 * Build a page-backed skb around the page_pool buffer.  The
+		 * hardware prepends two dummy bytes for IP header alignment.
 		 */
+		skb = napi_build_skb(page_address(page) + buf_off,
+				     mp->rx_frag_size);
+		if (unlikely(!skb)) {
+			stats->rx_dropped++;
+			page_pool_put_full_page(rxq->page_pool, page, true);
+			continue;
+		}
+		skb_mark_for_recycle(skb);
+		skb_reserve(skb, 2);
+
+		/* The -4 is for the CRC in the trailer of the received packet. */
 		skb_put(skb, byte_cnt - 2 - 4);
 
 		if (cmd_sts & LAYER_4_CHECKSUM_OK)
@@ -586,7 +606,7 @@ err:
 		if (cmd_sts & ERROR_SUMMARY)
 			stats->rx_errors++;
 
-		dev_kfree_skb(skb);
+		page_pool_put_full_page(rxq->page_pool, page, true);
 	}
 
 	if (rx < budget)
@@ -602,20 +622,18 @@ static int rxq_refill(struct rx_queue *rxq, int budget)
 
 	refilled = 0;
 	while (refilled < budget && rxq->rx_desc_count < rxq->rx_ring_size) {
-		struct sk_buff *skb;
+		struct page *page;
+		unsigned int offset;
+		unsigned int size;
 		int rx;
 		struct rx_desc *rx_desc;
-		int size;
 
-		skb = netdev_alloc_skb(mp->dev, mp->skb_size);
-
-		if (skb == NULL) {
+		size = mp->rx_frag_size;
+		page = page_pool_dev_alloc(rxq->page_pool, &offset, &size);
+		if (unlikely(!page)) {
 			mp->oom = 1;
 			goto oom;
 		}
-
-		if (SKB_DMA_REALIGN)
-			skb_reserve(skb, SKB_DMA_REALIGN);
 
 		refilled++;
 		rxq->rx_desc_count++;
@@ -626,22 +644,13 @@ static int rxq_refill(struct rx_queue *rxq, int budget)
 
 		rx_desc = rxq->rx_desc_area + rx;
 
-		size = skb_end_pointer(skb) - skb->data;
-		rx_desc->buf_ptr = dma_map_single(mp->dev->dev.parent,
-						  skb->data, size,
-						  DMA_FROM_DEVICE);
-		rx_desc->buf_size = size;
-		rxq->rx_skb[rx] = skb;
+		rx_desc->buf_ptr = (u32)(page_pool_get_dma_addr(page) + offset);
+		rx_desc->buf_size = mp->rx_buf_size;
+		rxq->rx_page[rx] = page;
+		rxq->rx_off[rx] = offset;
 		wmb();
 		rx_desc->cmd_sts = BUFFER_OWNED_BY_DMA | RX_ENABLE_INTERRUPT;
 		wmb();
-
-		/*
-		 * The hardware automatically prepends 2 bytes of
-		 * dummy data to each received packet, so that the
-		 * IP header ends up 16-byte aligned.
-		 */
-		skb_reserve(skb, 2);
 	}
 
 	if (refilled < budget)
@@ -1934,8 +1943,19 @@ static int mv643xx_eth_set_mac_address(struct net_device *dev, void *addr)
 /* rx/tx queue initialisation ***********************************************/
 static int rxq_init(struct mv643xx_eth_private *mp, int index)
 {
+	struct page_pool_params pp_params = {
+		.order = mp->rx_page_order,
+		.pool_size = mp->rx_ring_size,
+		.nid = NUMA_NO_NODE,
+		.dev = mp->dev->dev.parent,
+		.napi = &mp->napi,
+		.dma_dir = DMA_FROM_DEVICE,
+		.max_len = PAGE_SIZE << mp->rx_page_order,
+		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
+	};
 	struct rx_queue *rxq = mp->rxq + index;
 	struct rx_desc *rx_desc;
+	struct page_pool *pool;
 	int size;
 	int i;
 
@@ -1967,9 +1987,23 @@ static int rxq_init(struct mv643xx_eth_private *mp, int index)
 	memset(rxq->rx_desc_area, 0, size);
 
 	rxq->rx_desc_area_size = size;
-	rxq->rx_skb = kzalloc_objs(*rxq->rx_skb, rxq->rx_ring_size);
-	if (rxq->rx_skb == NULL)
+	rxq->rx_page = kcalloc(rxq->rx_ring_size, sizeof(*rxq->rx_page),
+			       GFP_KERNEL);
+	if (rxq->rx_page == NULL)
 		goto out_free;
+
+	rxq->rx_off = kcalloc(rxq->rx_ring_size, sizeof(*rxq->rx_off),
+			      GFP_KERNEL);
+	if (rxq->rx_off == NULL)
+		goto out_free_pages;
+
+	pool = page_pool_create(&pp_params);
+	if (IS_ERR(pool)) {
+		netdev_err(mp->dev,
+			   "can't allocate rx page pool (%ld)\n", PTR_ERR(pool));
+		goto out_free_off;
+	}
+	rxq->page_pool = pool;
 
 	rx_desc = rxq->rx_desc_area;
 	for (i = 0; i < rxq->rx_ring_size; i++) {
@@ -1986,6 +2020,12 @@ static int rxq_init(struct mv643xx_eth_private *mp, int index)
 	return 0;
 
 
+out_free_off:
+	kfree(rxq->rx_off);
+	rxq->rx_off = NULL;
+out_free_pages:
+	kfree(rxq->rx_page);
+	rxq->rx_page = NULL;
 out_free:
 	if (index == 0 && size <= mp->rx_desc_sram_size)
 		iounmap(rxq->rx_desc_area);
@@ -2006,16 +2046,22 @@ static void rxq_deinit(struct rx_queue *rxq)
 	rxq_disable(rxq);
 
 	for (i = 0; i < rxq->rx_ring_size; i++) {
-		if (rxq->rx_skb[i]) {
-			dev_consume_skb_any(rxq->rx_skb[i]);
+		if (rxq->rx_page[i]) {
+			page_pool_put_full_page(rxq->page_pool, rxq->rx_page[i],
+						false);
+			rxq->rx_page[i] = NULL;
 			rxq->rx_desc_count--;
 		}
 	}
 
 	if (rxq->rx_desc_count) {
-		netdev_err(mp->dev, "error freeing rx ring -- %d skbs stuck\n",
+		netdev_err(mp->dev, "error freeing rx ring -- %d pages stuck\n",
 			   rxq->rx_desc_count);
 	}
+
+	if (rxq->page_pool)
+		page_pool_destroy(rxq->page_pool);
+	rxq->page_pool = NULL;
 
 	if (rxq->index == 0 &&
 	    rxq->rx_desc_area_size <= mp->rx_desc_sram_size)
@@ -2024,7 +2070,10 @@ static void rxq_deinit(struct rx_queue *rxq)
 		dma_free_coherent(mp->dev->dev.parent, rxq->rx_desc_area_size,
 				  rxq->rx_desc_area, rxq->rx_desc_dma);
 
-	kfree(rxq->rx_skb);
+	kfree(rxq->rx_page);
+	rxq->rx_page = NULL;
+	kfree(rxq->rx_off);
+	rxq->rx_off = NULL;
 }
 
 static int txq_init(struct mv643xx_eth_private *mp, int index)
@@ -2389,30 +2438,39 @@ static void port_start(struct mv643xx_eth_private *mp)
 
 static void mv643xx_eth_recalc_skb_size(struct mv643xx_eth_private *mp)
 {
-	int skb_size;
+	unsigned int needed;
+	unsigned int frag_size;
+	unsigned int order;
 
 	/*
 	 * Reserve 2+14 bytes for an ethernet header (the hardware
 	 * automatically prepends 2 bytes of dummy data to each
 	 * received packet), 16 bytes for up to four VLAN tags, and
 	 * 4 bytes for the trailing FCS -- 36 bytes total.
-	 */
-	skb_size = mp->dev->mtu + 36;
-
-	/*
-	 * Make sure that the skb size is a multiple of 8 bytes, as
+	 *
+	 * Make sure that the buffer size is a multiple of 8 bytes, as
 	 * the lower three bits of the receive descriptor's buffer
 	 * size field are ignored by the hardware.
 	 */
-	mp->skb_size = (skb_size + 7) & ~7;
+	needed = (mp->dev->mtu + 36 + 7) & ~7;
 
 	/*
-	 * If NET_SKB_PAD is smaller than a cache line,
-	 * netdev_alloc_skb() will cause skb->data to be misaligned
-	 * to a cache line boundary.  If this is the case, include
-	 * some extra space to allow re-aligning the data area.
+	 * Each page_pool buffer is also a skb head, with the trailing
+	 * skb_shared_info kept inside it.  Pick the smallest power-of-two
+	 * chunk that fits both the maximum frame and the shared info.
+	 * For MTU 1500 this is 2 KiB, allowing two packets per page.
+	 * Larger MTUs use a full page (possibly high-order).
 	 */
-	mp->skb_size += SKB_DMA_REALIGN;
+	frag_size = roundup_pow_of_two(SKB_HEAD_ALIGN(needed));
+	order = get_order(frag_size);
+	if (frag_size < PAGE_SIZE)
+		order = get_order(32768);
+	if (WARN_ON_ONCE(SKB_WITH_OVERHEAD(frag_size) < needed))
+		frag_size = PAGE_SIZE << order;
+
+	mp->rx_page_order = order;
+	mp->rx_frag_size = frag_size;
+	mp->rx_buf_size = needed;
 }
 
 static int mv643xx_eth_open(struct net_device *dev)
