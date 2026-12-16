@@ -117,6 +117,23 @@ static inline unsigned long __crypto_memneq_16(const void *a, const void *b)
 		       get_unaligned((unsigned int *)(b + 12));
 		OPTIMIZER_HIDE_VAR(neq);
 	} else
+#else /* !CONFIG_HAVE_EFFICIENT_UNALIGNED_ACCESS */
+	if (sizeof(unsigned int) == 4 &&
+	    likely(!(((unsigned long)a | (unsigned long)b) &
+		     (sizeof(unsigned int) - 1)))) {
+		const unsigned int *a32 = a;
+		const unsigned int *b32 = b;
+
+		neq |= a32[0] ^ b32[0];
+		OPTIMIZER_HIDE_VAR(neq);
+		neq |= a32[1] ^ b32[1];
+		OPTIMIZER_HIDE_VAR(neq);
+		neq |= a32[2] ^ b32[2];
+		OPTIMIZER_HIDE_VAR(neq);
+		neq |= a32[3] ^ b32[3];
+		OPTIMIZER_HIDE_VAR(neq);
+		return neq;
+	}
 #endif /* CONFIG_HAVE_EFFICIENT_UNALIGNED_ACCESS */
 	{
 		neq |= *(unsigned char *)(a)    ^ *(unsigned char *)(b);
