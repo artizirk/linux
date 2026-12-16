@@ -106,18 +106,34 @@ FN_ENTRY
 
 		/* Routine for src & dst aligned */
 
-		bics	ip, len, #15
-		beq	2f
+		bics	ip, len, #31
+		beq	15f
 
-1:		load4l	r4, r5, r6, r7
+1:		PLD(	pld	[src, #64]		)
+		load4l	r4, r5, r6, r7
 		stmia	dst!, {r4, r5, r6, r7}
 		adcs	sum, sum, r4
 		adcs	sum, sum, r5
 		adcs	sum, sum, r6
 		adcs	sum, sum, r7
-		sub	ip, ip, #16
+		load4l	r4, r5, r6, r7
+		stmia	dst!, {r4, r5, r6, r7}
+		adcs	sum, sum, r4
+		adcs	sum, sum, r5
+		adcs	sum, sum, r6
+		adcs	sum, sum, r7
+		sub	ip, ip, #32
 		teq	ip, #0
 		bne	1b
+
+15:		tst	len, #16
+		beq	2f
+		load4l	r4, r5, r6, r7
+		stmia	dst!, {r4, r5, r6, r7}
+		adcs	sum, sum, r4
+		adcs	sum, sum, r5
+		adcs	sum, sum, r6
+		adcs	sum, sum, r7
 
 2:		ands	ip, len, #12
 		beq	4f
@@ -173,7 +189,8 @@ FN_ENTRY
 		mov	r4, r5, lspull #8		@ C = 0
 		bics	ip, len, #15
 		beq	2f
-1:		load4l	r5, r6, r7, r8
+1:		PLD(	pld	[src, #64]		)
+		load4l	r5, r6, r7, r8
 		orr	r4, r4, r5, lspush #24
 		mov	r5, r5, lspull #8
 		orr	r5, r5, r6, lspush #24
@@ -225,7 +242,8 @@ FN_ENTRY
 		adds	sum, sum, #0
 		bics	ip, len, #15
 		beq	2f
-1:		load4l	r5, r6, r7, r8
+1:		PLD(	pld	[src, #64]		)
+		load4l	r5, r6, r7, r8
 		orr	r4, r4, r5, lspush #16
 		mov	r5, r5, lspull #16
 		orr	r5, r5, r6, lspush #16
@@ -279,7 +297,8 @@ FN_ENTRY
 		adds	sum, sum, #0
 		bics	ip, len, #15
 		beq	2f
-1:		load4l	r5, r6, r7, r8
+1:		PLD(	pld	[src, #64]		)
+		load4l	r5, r6, r7, r8
 		orr	r4, r4, r5, lspush #8
 		mov	r5, r5, lspull #24
 		orr	r5, r5, r6, lspush #8
