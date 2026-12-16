@@ -94,6 +94,8 @@ static inline void chacha20_crypt(struct chacha_state *state, u8 *dst,
 	chacha_crypt(state, dst, src, bytes, 20);
 }
 
+void chacha20_keystream32(struct chacha_state *state, u8 out[at_least 32]);
+
 static inline void chacha_zeroize_state(struct chacha_state *state)
 {
 	memzero_explicit(state, sizeof(*state));

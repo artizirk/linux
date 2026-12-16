@@ -206,9 +206,9 @@
 
 	orr		r10, r14, r12
 
-	// Use slow path if fewer than 64 bytes remain.
+	// Use fast aligned tail or slow path if fewer than 64 bytes remain.
 	cmp		r11, #64
-	blo		.Lxor_slowpath\@
+	blo		.Lxor_tail\@
 
 	// Use slow path if IN and/or OUT isn't 4-byte aligned.  Needed even on
 	// ARMv6+, since ldmia and stmia (used below) still require alignment.
@@ -230,8 +230,8 @@
 	add		X3, X3, r11
 	_le32_bswap_4x	X0, X1, X2, X3,  r8
 	ldmia		r12!, {r8-r11}
-	PLD(	pld	[r12, #64]		)
-	PLD(	pld	[r12, #96]		)
+	PLD(	pld	[r12, #48]		)
+	PLD(	pld	[r12, #80]		)
 	eor		X0, X0, r8
 	eor		X1, X1, r9
 	eor		X2, X2, r10
@@ -241,18 +241,15 @@
 	// x4-x7
 	__ldrd		r8, r9, sp, 48
 	__ldrd		r10, r11, sp, 56
+	ldmia		r12!, {X0-X3}
 #ifdef CHACHA_EXPLICIT_ROTATE
 	add		X4, r8, X4
 	add		X5, r9, X5
-#else
-	add		X4, r8, X4, ror #brot
-	add		X5, r9, X5, ror #brot
-#endif
-	ldmia		r12!, {X0-X3}
-#ifdef CHACHA_EXPLICIT_ROTATE
 	add		X6, r10, X6
 	add		X7, r11, X7
 #else
+	add		X4, r8, X4, ror #brot
+	add		X5, r9, X5, ror #brot
 	add		X6, r10, X6, ror #brot
 	add		X7, r11, X7, ror #brot
 #endif
@@ -327,6 +324,131 @@
 	__strd		r10, r11, sp, 8		// store x10-x11 before state
 	ldmia		r14, {r10-r12,r14}	// load x12-x15
 	b		.Lnext_block\@
+
+.Lxor_tail\@:
+	// Fast path for IN == NULL && LEN == 32 (Block-0 Poly1305 keygen,
+	// sharing the exact same _chacha_permute code to preserve L1I cache).
+	cmp		r12, #0
+	beq		.Lkeygen32\@
+
+	// Fast path for 4-byte-aligned word-multiple tail <= 32 bytes (e.g.
+	// 12-byte / 28-byte tail of 1420 B / 1436 B WireGuard packets).
+	// Avoids spilling all 64 B of keystream to stack and computing x8-x15.
+	orr		r10, r10, r11
+	tst		r10, #3
+	bne		.Lxor_slowpath\@
+	cmp		r11, #32
+	bhi		.Lxor_slowpath\@
+
+	// Compute x0-x3 keystream words
+	__ldrd		r8, r9, sp, 32
+	__ldrd		r10, r11, sp, 40
+	add		X0, X0, r8
+	add		X1, X1, r9
+	add		X2, X2, r10
+	add		X3, X3, r11
+	_le32_bswap_4x	X0, X1, X2, X3,  r8
+	ldr		r11, [sp, #104]		// LEN (4..32, multiple of 4)
+	cmp		r11, #16
+	blo		.Lxor_tail_lt16\@
+
+	// >= 16 bytes: XOR full x0-x3
+	ldmia		r12!, {r8-r11}
+	eor		X0, X0, r8
+	eor		X1, X1, r9
+	eor		X2, X2, r10
+	eor		X3, X3, r11
+	stmia		r14!, {X0-X3}
+	ldr		r11, [sp, #104]
+	subs		r11, r11, #16
+	beq		.Lxor_tail_done\@
+
+	// Compute x4-x7 and XOR remaining 4..16 bytes
+	__ldrd		r8, r9, sp, 48
+	__ldrd		r10, r11, sp, 56
+#ifdef CHACHA_EXPLICIT_ROTATE
+	add		X0, r8, X4
+	add		X1, r9, X5
+	add		X2, r10, X6
+	add		X3, r11, X7
+#else
+	add		X0, r8, X4, ror #brot
+	add		X1, r9, X5, ror #brot
+	add		X2, r10, X6, ror #brot
+	add		X3, r11, X7, ror #brot
+#endif
+	_le32_bswap_4x	X0, X1, X2, X3,  r8
+	ldr		r11, [sp, #104]
+	sub		r11, r11, #16
+	cmp		r11, #16
+	bne		.Lxor_tail_lt16\@
+	ldmia		r12!, {r8-r11}
+	eor		X0, X0, r8
+	eor		X1, X1, r9
+	eor		X2, X2, r10
+	eor		X3, X3, r11
+	stmia		r14!, {X0-X3}
+	b		.Lxor_tail_done\@
+
+.Lxor_tail_lt16\@:
+	// r11 is 4, 8, or 12; keystream words are in X0, X1, X2
+	ldr		r8, [r12], #4
+	eor		X0, X0, r8
+	str		X0, [r14], #4
+	subs		r11, r11, #4
+	beq		.Lxor_tail_done\@
+	ldr		r8, [r12], #4
+	eor		X1, X1, r8
+	str		X1, [r14], #4
+	subs		r11, r11, #4
+	beq		.Lxor_tail_done\@
+	ldr		r8, [r12], #4
+	eor		X2, X2, r8
+	str		X2, [r14], #4
+
+.Lxor_tail_done\@:
+	add		sp, #32
+	b		.Ldone\@
+
+.Lkeygen32\@:
+	// Direct 32-byte keystream store (x0-x7) without ZERO_PAGE or stack spill
+	__ldrd		r8, r9, sp, 32
+	__ldrd		r10, r11, sp, 40
+	add		X0, X0, r8
+	add		X1, X1, r9
+	add		X2, X2, r10
+	add		X3, X3, r11
+	_le32_bswap_4x	X0, X1, X2, X3,  r8
+	__ldrd		r8, r9, sp, 48
+	__ldrd		r10, r11, sp, 56
+#ifdef CHACHA_EXPLICIT_ROTATE
+	add		X4, r8, X4
+	add		X5, r9, X5
+	add		X6, r10, X6
+	add		X7, r11, X7
+#else
+	add		X4, r8, X4, ror #brot
+	add		X5, r9, X5, ror #brot
+	add		X6, r10, X6, ror #brot
+	add		X7, r11, X7, ror #brot
+#endif
+	_le32_bswap_4x	X4, X5, X6, X7,  r8
+	tst		r14, #3
+	bne		.Lkeygen32_unaligned\@
+	stmia		r14, {X0-X7}
+	add		sp, #32
+	b		.Ldone\@
+
+.Lkeygen32_unaligned\@:
+	push		{X0-X7}
+	mov		r8, sp
+	mov		r9, #32
+1:	ldrb		r10, [r8], #1
+	strb		r10, [r14], #1
+	subs		r9, r9, #1
+	bne		1b
+	add		sp, #64
+	b		.Ldone\@
 
 .Lxor_slowpath\@:
 	// Slow path: < 64 bytes remaining, or unaligned input or output buffer.
@@ -461,22 +583,19 @@ ENTRY(chacha_doarm)
 
 	// Push state x0-x15 onto stack.
 	// Also store an extra copy of x10-x11 just before the state.
-
-	add		X12, r3, #48
-	ldm		X12, {X12,X13,X14,X15}
-	push		{X12,X13,X14,X15}
-	sub		sp, sp, #64
-
-	ldr		X8_X10, [r3, #40]
-	ldr		X9_X11, [r3, #44]
-	__strd		X8_X10, X9_X11, sp, 8
-	__strd		X8_X10, X9_X11, sp, 56
-	ldm		r3, {X0-X9_X11}
-	__strd		X0, X1, sp, 16
-	__strd		X2, X3, sp, 24
-	__strd		X4, X5, sp, 32
-	__strd		X6, X7, sp, 40
-	__strd		X8_X10, X9_X11, sp, 48
+	// Use stmia/str rather than back-to-back strd, which stalls on Feroceon.
+	sub		sp, sp, #80
+	add		r4, r3, #40
+	ldmia		r4, {r5-r10}		// load x10-x15
+	str		r5, [sp, #8]
+	str		r6, [sp, #12]
+	add		r4, sp, #56
+	stmia		r4, {r5-r10}		// store orig_x10-orig_x15
+	ldm		r3, {X0-X9_X11}		// load x0-x9
+	add		X12, sp, #16
+	stmia		X12, {X0-X9_X11}	// store orig_x0-orig_x9
+	add		X12, sp, #64
+	ldm		X12, {X12,X13,X14,X15}	// load x12-x15
 
 	beq		1f
 	_chacha		20
