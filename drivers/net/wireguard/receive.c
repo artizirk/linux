@@ -13,7 +13,9 @@
 
 #include <linux/ip.h>
 #include <linux/ipv6.h>
+#include <linux/skbuff_ref.h>
 #include <linux/udp.h>
+#include <linux/unaligned.h>
 #include <net/ip_tunnels.h>
 
 /* Must be called with bh disabled. */
@@ -239,9 +241,26 @@ static void keep_key_fresh(struct wg_peer *peer)
 	}
 }
 
-static bool decrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair)
+static noinline bool decrypt_packet_sg(struct sk_buff *skb,
+				       struct noise_keypair *keypair,
+				       int num_frags)
 {
 	struct scatterlist sg[MAX_SKB_FRAGS + 8];
+
+	if (unlikely(num_frags > ARRAY_SIZE(sg)))
+		return false;
+
+	sg_init_table(sg, num_frags);
+	if (skb_to_sgvec(skb, sg, 0, skb->len) <= 0)
+		return false;
+
+	return chacha20poly1305_decrypt_sg_inplace(sg, skb->len, NULL, 0,
+						   PACKET_CB(skb)->nonce,
+						   keypair->receiving.key);
+}
+
+static bool decrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair)
+{
 	struct sk_buff *trailer;
 	unsigned int offset;
 	int num_frags;
@@ -257,7 +276,80 @@ static bool decrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair)
 	}
 
 	PACKET_CB(skb)->nonce =
-		le64_to_cpu(((struct message_data *)skb->data)->counter);
+		get_unaligned_le64(&((struct message_data *)skb->data)->counter);
+
+	/* Fast path for uncloned linear skbs: decrypt in-place directly
+	 * without skb_cow_data or scatterlist overhead.
+	 */
+	if (!skb_is_nonlinear(skb) && !skb_cloned(skb)) {
+		skb_pull(skb, sizeof(struct message_data));
+		if (!chacha20poly1305_decrypt(skb->data, skb->data, skb->len,
+					      NULL, 0, PACKET_CB(skb)->nonce,
+					      keypair->receiving.key))
+			return false;
+		__skb_trim(skb, skb->len - noise_encrypted_len(0));
+		return true;
+	}
+
+	/* Fast path for single lowmem-frag RX skbs (e.g. napi_gro_frags):
+	 * - If the page is exclusively owned (pp_ref_count == 1 && page_ref == 1),
+	 *   decrypt in-place with zero allocation.
+	 * - Otherwise (half-page page_pool frags or cloned skbs such as AF_PACKET),
+	 *   decrypt out-of-place directly into a private linear head in one pass,
+	 *   avoiding skb_cow_data's ciphertext memcpy without modifying the shared frag.
+	 */
+	if (likely(skb_headlen(skb) == sizeof(struct message_data) &&
+		   skb_shinfo(skb)->nr_frags == 1 && !skb_has_frag_list(skb) &&
+		   skb->len > sizeof(struct message_data) + noise_encrypted_len(0))) {
+		skb_frag_t *frag = &skb_shinfo(skb)->frags[0];
+		netmem_ref netmem = skb_frag_netmem(frag);
+
+		if (likely(!netmem_is_net_iov(netmem) &&
+			   !PageHighMem(netmem_to_page(netmem)))) {
+			unsigned int frag_len = skb_frag_size(frag);
+
+			if (skb->pp_recycle && !skb_cloned(skb) &&
+			    atomic_long_read(netmem_get_pp_ref_count_ref(netmem)) == 1 &&
+			    page_ref_count(netmem_to_page(netmem)) == 1) {
+				u8 *buf = skb_frag_address(frag);
+
+				skb_pull(skb, sizeof(struct message_data));
+				if (!chacha20poly1305_decrypt(buf, buf, skb->len,
+							      NULL, 0,
+							      PACKET_CB(skb)->nonce,
+							      keypair->receiving.key))
+					return false;
+				skb_frag_size_sub(frag, noise_encrypted_len(0));
+				skb->len -= noise_encrypted_len(0);
+				skb->data_len -= noise_encrypted_len(0);
+				return true;
+			} else {
+				unsigned int plain_len =
+					frag_len - noise_encrypted_len(0);
+				int ntail = (int)plain_len - skb_tailroom(skb);
+
+				if (skb_cloned(skb) || ntail > 0) {
+					if (unlikely(pskb_expand_head(skb, 0,
+						     max(ntail, 0), GFP_ATOMIC)))
+						return false;
+					frag = &skb_shinfo(skb)->frags[0];
+				}
+				if (!chacha20poly1305_decrypt(skb_tail_pointer(skb),
+							      skb_frag_address(frag),
+							      frag_len, NULL, 0,
+							      PACKET_CB(skb)->nonce,
+							      keypair->receiving.key))
+					return false;
+				skb_frag_unref(skb, 0);
+				skb_shinfo(skb)->nr_frags = 0;
+				skb->data_len = 0;
+				skb->tail += plain_len;
+				skb->len -= noise_encrypted_len(0);
+				__skb_pull(skb, sizeof(struct message_data));
+				return true;
+			}
+		}
+	}
 
 	/* We ensure that the network header is part of the packet before we
 	 * call skb_cow_data, so that there's no chance that data is removed
@@ -268,17 +360,17 @@ static bool decrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair)
 	num_frags = skb_cow_data(skb, 0, &trailer);
 	offset += sizeof(struct message_data);
 	skb_pull(skb, offset);
-	if (unlikely(num_frags < 0 || num_frags > ARRAY_SIZE(sg)))
+	if (unlikely(num_frags < 0))
 		return false;
 
-	sg_init_table(sg, num_frags);
-	if (skb_to_sgvec(skb, sg, 0, skb->len) <= 0)
+	if (likely(num_frags == 1 && !skb_is_nonlinear(skb))) {
+		if (!chacha20poly1305_decrypt(skb->data, skb->data, skb->len,
+					      NULL, 0, PACKET_CB(skb)->nonce,
+					      keypair->receiving.key))
+			return false;
+	} else if (!decrypt_packet_sg(skb, keypair, num_frags)) {
 		return false;
-
-	if (!chacha20poly1305_decrypt_sg_inplace(sg, skb->len, NULL, 0,
-					         PACKET_CB(skb)->nonce,
-						 keypair->receiving.key))
-		return false;
+	}
 
 	/* Another ugly situation of pushing and pulling the header so as to
 	 * keep endpoint information intact.
@@ -440,7 +532,9 @@ int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 	struct wg_peer *peer = container_of(napi, struct wg_peer, napi);
 	struct noise_keypair *keypair;
 	struct endpoint endpoint;
+#ifdef CONFIG_SMP
 	enum packet_state state;
+#endif
 	struct sk_buff *skb;
 	int work_done = 0;
 	bool free;
@@ -448,6 +542,15 @@ int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 	if (unlikely(budget <= 0))
 		return 0;
 
+#ifndef CONFIG_SMP
+	while ((skb = wg_prev_queue_peek(&peer->rx_queue)) != NULL) {
+		wg_prev_queue_drop_peeked(&peer->rx_queue);
+		keypair = PACKET_CB(skb)->keypair;
+		free = true;
+
+		if (unlikely(!decrypt_packet(skb, keypair)))
+			goto next;
+#else
 	while ((skb = wg_prev_queue_peek(&peer->rx_queue)) != NULL &&
 	       (state = atomic_read_acquire(&PACKET_CB(skb)->state)) !=
 		       PACKET_STATE_UNCRYPTED) {
@@ -457,6 +560,7 @@ int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 
 		if (unlikely(state != PACKET_STATE_CRYPTED))
 			goto next;
+#endif
 
 		if (unlikely(!counter_validate(&keypair->receiving_counter,
 					       PACKET_CB(skb)->nonce))) {
@@ -510,7 +614,9 @@ static void wg_packet_consume_data(struct wg_device *wg, struct sk_buff *skb)
 {
 	__le32 idx = ((struct message_data *)skb->data)->key_idx;
 	struct wg_peer *peer = NULL;
+#ifdef CONFIG_SMP
 	int ret;
+#endif
 
 	rcu_read_lock_bh();
 	PACKET_CB(skb)->keypair =
@@ -523,6 +629,13 @@ static void wg_packet_consume_data(struct wg_device *wg, struct sk_buff *skb)
 	if (unlikely(READ_ONCE(peer->is_dead)))
 		goto err;
 
+#ifndef CONFIG_SMP
+	if (unlikely(!wg_prev_queue_enqueue(&peer->rx_queue, skb)))
+		goto err;
+	napi_schedule(&peer->napi);
+	rcu_read_unlock_bh();
+	return;
+#else
 	ret = wg_queue_enqueue_per_device_and_peer(&wg->decrypt_queue, &peer->rx_queue, skb,
 						   wg->packet_crypt_wq);
 	if (unlikely(ret == -EPIPE))
@@ -531,6 +644,7 @@ static void wg_packet_consume_data(struct wg_device *wg, struct sk_buff *skb)
 		rcu_read_unlock_bh();
 		return;
 	}
+#endif
 err:
 	wg_noise_keypair_put(PACKET_CB(skb)->keypair, false);
 err_keypair:
