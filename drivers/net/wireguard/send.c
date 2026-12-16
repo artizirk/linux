@@ -14,6 +14,7 @@
 #include <linux/uio.h>
 #include <linux/inetdevice.h>
 #include <linux/socket.h>
+#include <linux/unaligned.h>
 #include <net/ip_tunnels.h>
 #include <net/udp.h>
 #include <net/sock.h>
@@ -159,10 +160,28 @@ static unsigned int calculate_skb_padding(struct sk_buff *skb)
 	return padded_size - last_unit;
 }
 
+static noinline bool encrypt_packet_sg(struct sk_buff *skb,
+				       struct noise_keypair *keypair,
+				       int num_frags,
+				       unsigned int plaintext_len)
+{
+	struct scatterlist sg[MAX_SKB_FRAGS + 8];
+
+	if (unlikely(num_frags > ARRAY_SIZE(sg)))
+		return false;
+
+	sg_init_table(sg, num_frags);
+	if (skb_to_sgvec(skb, sg, sizeof(struct message_data),
+			 noise_encrypted_len(plaintext_len)) <= 0)
+		return false;
+	return chacha20poly1305_encrypt_sg_inplace(sg, plaintext_len, NULL, 0,
+						   PACKET_CB(skb)->nonce,
+						   keypair->sending.key);
+}
+
 static bool encrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair)
 {
 	unsigned int padding_len, plaintext_len, trailer_len;
-	struct scatterlist sg[MAX_SKB_FRAGS + 8];
 	struct message_data *header;
 	struct sk_buff *trailer;
 	int num_frags;
@@ -190,13 +209,14 @@ static bool encrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair)
 
 	/* Expand data section to have room for padding and auth tag. */
 	num_frags = skb_cow_data(skb, trailer_len, &trailer);
-	if (unlikely(num_frags < 0 || num_frags > ARRAY_SIZE(sg)))
+	if (unlikely(num_frags < 0))
 		return false;
 
 	/* Set the padding to zeros, and make sure it and the auth tag are part
 	 * of the skb.
 	 */
-	memset(skb_tail_pointer(trailer), 0, padding_len);
+	if (padding_len)
+		memset(skb_tail_pointer(trailer), 0, padding_len);
 
 	/* Only after checksumming can we safely add on the padding at the end
 	 * and the header.
@@ -205,17 +225,20 @@ static bool encrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair)
 	header = (struct message_data *)skb_push(skb, sizeof(*header));
 	header->header.type = cpu_to_le32(MESSAGE_DATA);
 	header->key_idx = keypair->remote_index;
-	header->counter = cpu_to_le64(PACKET_CB(skb)->nonce);
+	put_unaligned_le64(PACKET_CB(skb)->nonce, &header->counter);
 	pskb_put(skb, trailer, trailer_len);
 
+	if (likely(num_frags == 1 && !skb_is_nonlinear(skb))) {
+		u8 *data = skb->data + sizeof(struct message_data);
+
+		chacha20poly1305_encrypt(data, data, plaintext_len, NULL, 0,
+					 PACKET_CB(skb)->nonce,
+					 keypair->sending.key);
+		return true;
+	}
+
 	/* Now we can encrypt the scattergather segments */
-	sg_init_table(sg, num_frags);
-	if (skb_to_sgvec(skb, sg, sizeof(struct message_data),
-			 noise_encrypted_len(plaintext_len)) <= 0)
-		return false;
-	return chacha20poly1305_encrypt_sg_inplace(sg, plaintext_len, NULL, 0,
-						   PACKET_CB(skb)->nonce,
-						   keypair->sending.key);
+	return encrypt_packet_sg(skb, keypair, num_frags, plaintext_len);
 }
 
 void wg_packet_send_keepalive(struct wg_peer *peer)
@@ -308,10 +331,60 @@ void wg_packet_encrypt_worker(struct work_struct *work)
 	}
 }
 
+#ifndef CONFIG_SMP
+static DEFINE_PER_CPU(bool, wg_tx_inline_active);
+#endif
+
 static void wg_packet_create_data(struct wg_peer *peer, struct sk_buff *first)
 {
 	struct wg_device *wg = peer->device;
 	int ret = -EINVAL;
+
+#ifndef CONFIG_SMP
+	rcu_read_lock_bh();
+	if (likely(!__this_cpu_read(wg_tx_inline_active))) {
+		struct noise_keypair *keypair = PACKET_CB(first)->keypair;
+		struct sk_buff *skb, *next;
+		bool data_sent = false;
+		bool any_sent = false;
+
+		__this_cpu_write(wg_tx_inline_active, true);
+		if (unlikely(READ_ONCE(peer->is_dead))) {
+			kfree_skb_list(first);
+		} else {
+			skb_list_walk_safe(first, skb, next) {
+				if (likely(encrypt_packet(skb, keypair))) {
+					bool is_keepalive =
+						skb->len == message_data_len(0);
+					u8 ds = PACKET_CB(skb)->ds;
+
+					wg_reset_packet(skb, true);
+					any_sent = true;
+					if (likely(!wg_socket_send_skb_to_peer(peer, skb, ds) &&
+						   !is_keepalive))
+						data_sent = true;
+				} else {
+					kfree_skb(skb);
+					kfree_skb_list(next);
+					break;
+				}
+			}
+			if (likely(any_sent)) {
+				wg_timers_any_authenticated_packet_traversal(peer);
+				wg_timers_any_authenticated_packet_sent(peer);
+				if (likely(data_sent))
+					wg_timers_data_sent(peer);
+				keep_key_fresh(peer);
+			}
+		}
+		__this_cpu_write(wg_tx_inline_active, false);
+		rcu_read_unlock_bh();
+		wg_noise_keypair_put(keypair, false);
+		wg_peer_put(peer);
+		return;
+	}
+	rcu_read_unlock_bh();
+#endif
 
 	rcu_read_lock_bh();
 	if (unlikely(READ_ONCE(peer->is_dead)))
