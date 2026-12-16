@@ -66,9 +66,11 @@ __chacha20poly1305_encrypt(u8 *dst, const u8 *src, const size_t src_len,
 	chacha20_crypt(chacha_state, b.block0, pad0, sizeof(b.block0));
 	poly1305_init(&poly1305_state, b.block0);
 
-	poly1305_update(&poly1305_state, ad, ad_len);
-	if (ad_len & 0xf)
-		poly1305_update(&poly1305_state, pad0, 0x10 - (ad_len & 0xf));
+	if (ad_len) {
+		poly1305_update(&poly1305_state, ad, ad_len);
+		if (ad_len & 0xf)
+			poly1305_update(&poly1305_state, pad0, 0x10 - (ad_len & 0xf));
+	}
 
 	chacha20_crypt(chacha_state, dst, src, src_len);
 
@@ -140,9 +142,11 @@ __chacha20poly1305_decrypt(u8 *dst, const u8 *src, const size_t src_len,
 	chacha20_crypt(chacha_state, b.block0, pad0, sizeof(b.block0));
 	poly1305_init(&poly1305_state, b.block0);
 
-	poly1305_update(&poly1305_state, ad, ad_len);
-	if (ad_len & 0xf)
-		poly1305_update(&poly1305_state, pad0, 0x10 - (ad_len & 0xf));
+	if (ad_len) {
+		poly1305_update(&poly1305_state, ad, ad_len);
+		if (ad_len & 0xf)
+			poly1305_update(&poly1305_state, pad0, 0x10 - (ad_len & 0xf));
+	}
 
 	dst_len = src_len - POLY1305_DIGEST_SIZE;
 	poly1305_update(&poly1305_state, src, dst_len);
@@ -250,7 +254,7 @@ bool chacha20poly1305_crypt_sg_inplace(struct scatterlist *src,
 	chacha20_crypt(&chacha_state, b.block0, pad0, sizeof(b.block0));
 	poly1305_init(&poly1305_state, b.block0);
 
-	if (unlikely(ad_len)) {
+	if (ad_len) {
 		poly1305_update(&poly1305_state, ad, ad_len);
 		if (ad_len & 0xf)
 			poly1305_update(&poly1305_state, pad0, 0x10 - (ad_len & 0xf));

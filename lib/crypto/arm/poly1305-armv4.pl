@@ -223,10 +223,97 @@ poly1305_blocks:
 #endif
 
 	mov	lr,$inp
-	cmp	$padbit,#0
 	str	$r1,[sp,#20]
 	str	$r2,[sp,#24]
 	str	$r3,[sp,#28]
+#if __ARM_ARCH__<7 && !defined(__ARMEB__)
+	tst	lr,#3
+	bne	.Loop_unaligned
+	cmp	$padbit,#0
+	b	.Loop_aligned
+
+.align	4
+.Loop_aligned:
+# if __ARM_ARCH__>=5
+	pld	[lr,#64]
+# endif
+	ldmia	lr!,{r0-r3}		@ load 4 aligned words
+# ifdef __thumb2__
+	it	hi
+# endif
+	addhi	$h4,$h4,#1		@ 1<<128
+	adds	$h0,$h0,r0		@ accumulate input
+	str	lr,[sp,#8]		@ offload input pointer
+	adcs	$h1,$h1,r1
+	add	$s1,$r1,$r1,lsr#2
+	adcs	$h2,$h2,r2
+	add	$s2,$r2,$r2,lsr#2
+	adcs	$h3,$h3,r3
+	add	$s3,$r3,$r3,lsr#2
+
+	umull	r2,r3,$h1,$r0
+	 adc	$h4,$h4,#0
+	umull	r0,r1,$h0,$r0
+	umlal	r2,r3,$h4,$s1
+	umlal	r0,r1,$h3,$s1
+	ldr	$r1,[sp,#20]		@ reload $r1
+	umlal	r2,r3,$h2,$s3
+	umlal	r0,r1,$h1,$s3
+	umlal	r2,r3,$h3,$s2
+	umlal	r0,r1,$h2,$s2
+	umlal	r2,r3,$h0,$r1
+	str	r0,[sp,#0]		@ future $h0
+	 mul	r0,$s2,$h4
+	ldr	$r2,[sp,#24]		@ reload $r2
+	adds	r2,r2,r1		@ d1+=d0>>32
+	 eor	r1,r1,r1
+	adc	lr,r3,#0		@ future $h2
+	str	r2,[sp,#4]		@ future $h1
+
+	mul	r2,$s3,$h4
+	eor	r3,r3,r3
+	umlal	r0,r1,$h3,$s3
+	ldr	$r3,[sp,#28]		@ reload $r3
+	umlal	r2,r3,$h3,$r0
+	umlal	r0,r1,$h2,$r0
+	umlal	r2,r3,$h2,$r1
+	umlal	r0,r1,$h1,$r1
+	umlal	r2,r3,$h1,$r2
+	umlal	r0,r1,$h0,$r2
+	umlal	r2,r3,$h0,$r3
+# if __ARM_ARCH__>=5 && defined(CONFIG_AEABI)
+	ldrd	$h0,$h1,[sp,#0]
+	mul	$h4,$r0,$h4
+# else
+	ldr	$h0,[sp,#0]
+	mul	$h4,$r0,$h4
+	ldr	$h1,[sp,#4]
+# endif
+
+	adds	$h2,lr,r0		@ d2+=d1>>32
+	ldr	lr,[sp,#8]		@ reload input pointer
+	adc	r1,r1,#0
+	adds	$h3,r2,r1		@ d3+=d2>>32
+	ldr	r0,[sp,#16]		@ reload end pointer
+	adc	r3,r3,#0
+	add	$h4,$h4,r3		@ h4+=d3>>32
+
+	and	r1,$h4,#-4
+	and	$h4,$h4,#3
+	add	r1,r1,r1,lsr#2		@ *=5
+	adds	$h0,$h0,r1
+	adcs	$h1,$h1,#0
+	adcs	$h2,$h2,#0
+	adcs	$h3,$h3,#0
+	adc	$h4,$h4,#0
+
+	cmp	r0,lr			@ done yet?
+	bhi	.Loop_aligned
+	b	.Ldone_blocks
+
+.Loop_unaligned:
+#endif
+	cmp	$padbit,#0
 	b	.Loop
 
 .align	4
@@ -349,6 +436,7 @@ poly1305_blocks:
 	cmp	r0,lr			@ done yet?
 	bhi	.Loop
 
+.Ldone_blocks:
 	ldr	$ctx,[sp,#12]
 	add	sp,sp,#32
 	stmdb	$ctx,{$h0-$h4}		@ store the result

@@ -51,7 +51,7 @@
 .endm
 
 .macro __ldrd		a, b, src, offset
-#if __LINUX_ARM_ARCH__ >= 6
+#if __LINUX_ARM_ARCH__ >= 6 || (__LINUX_ARM_ARCH__ == 5 && defined(CONFIG_AEABI))
 	ldrd		\a, \b, [\src, #\offset]
 #else
 	ldr		\a, [\src, #\offset]
@@ -60,7 +60,7 @@
 .endm
 
 .macro __strd		a, b, dst, offset
-#if __LINUX_ARM_ARCH__ >= 6
+#if __LINUX_ARM_ARCH__ >= 6 || (__LINUX_ARM_ARCH__ == 5 && defined(CONFIG_AEABI))
 	strd		\a, \b, [\dst, #\offset]
 #else
 	str		\a, [\dst, #\offset]
@@ -185,6 +185,8 @@
 	add		X3, X3, r11
 	_le32_bswap_4x	X0, X1, X2, X3,  r8
 	ldmia		r12!, {r8-r11}
+	PLD(	pld	[r12, #64]		)
+	PLD(	pld	[r12, #96]		)
 	eor		X0, X0, r8
 	eor		X1, X1, r9
 	eor		X2, X2, r10
@@ -386,7 +388,8 @@ ENTRY(chacha_doarm)
 	push		{X12,X13,X14,X15}
 	sub		sp, sp, #64
 
-	__ldrd		X8_X10, X9_X11, r3, 40
+	ldr		X8_X10, [r3, #40]
+	ldr		X9_X11, [r3, #44]
 	__strd		X8_X10, X9_X11, sp, 8
 	__strd		X8_X10, X9_X11, sp, 56
 	ldm		r3, {X0-X9_X11}
