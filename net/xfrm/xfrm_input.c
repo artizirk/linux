@@ -848,7 +848,7 @@ int xfrm_trans_queue_net(struct net *net, struct sk_buff *skb,
 	spin_lock_bh(&trans->queue_lock);
 	__skb_queue_tail(&trans->queue, skb);
 	spin_unlock_bh(&trans->queue_lock);
-	schedule_work(&trans->work);
+	queue_work(system_bh_wq, &trans->work);
 	return 0;
 }
 EXPORT_SYMBOL(xfrm_trans_queue_net);
