@@ -14,15 +14,19 @@
  * (x8, x9) to the stack and swap them out with (x10, x11).  This adds one
  * 'ldrd' and one 'strd' instruction per round.
  *
- * All rotates are performed using the implicit rotate operand accepted by the
- * 'add' and 'eor' instructions.  This is faster than using explicit rotate
- * instructions.  To make this work, we allow the values in the second and last
- * rows of the ChaCha state matrix (rows 'b' and 'd') to temporarily have the
- * wrong rotation amount.  The rotation amount is then fixed up just in time
- * when the values are used.  'brot' is the number of bits the values in row 'b'
- * need to be rotated right to arrive at the correct values, and 'drot'
- * similarly for row 'd'.  (brot, drot) start out as (0, 0) but we make it such
- * that they end up as (25, 24) after every round.
+ * On ARMv6 and newer, rotates are performed using the implicit rotate operand
+ * accepted by the 'add' and 'eor' instructions.  To make this work, we allow
+ * the values in the second and last rows of the ChaCha state matrix (rows 'b'
+ * and 'd') to temporarily have the wrong rotation amount.  The rotation amount
+ * is then fixed up just in time when the values are used.  'brot' is the
+ * number of bits the values in row 'b' need to be rotated right to arrive at
+ * the correct values, and 'drot' similarly for row 'd'.  (brot, drot) start out
+ * as (0, 0) but we make it such that they end up as (25, 24) after every round.
+ *
+ * On ARMv5TE (Feroceon), a data-processing instruction with a shifted register
+ * operand takes two cycles, while an explicit rotate (mov/ror) takes one.
+ * Use canonical state with explicit rotates there instead, which is ~25%
+ * faster despite using more instructions.
  */
 
 	// ChaCha state registers
@@ -68,8 +72,44 @@
 #endif
 .endm
 
-.macro _halfround	a1, b1, c1, d1,  a2, b2, c2, d2
+#if __LINUX_ARM_ARCH__ < 6
+#define CHACHA_EXPLICIT_ROTATE
+#endif
 
+.macro _halfround	a1, b1, c1, d1,  a2, b2, c2, d2
+#ifdef CHACHA_EXPLICIT_ROTATE
+	// a += b; d ^= a; d = rol(d, 16);
+	add		\a1, \a1, \b1
+	add		\a2, \a2, \b2
+	eor		\d1, \d1, \a1
+	eor		\d2, \d2, \a2
+	ror		\d1, \d1, #16
+	ror		\d2, \d2, #16
+
+	// c += d; b ^= c; b = rol(b, 12);
+	add		\c1, \c1, \d1
+	add		\c2, \c2, \d2
+	eor		\b1, \b1, \c1
+	eor		\b2, \b2, \c2
+	ror		\b1, \b1, #20
+	ror		\b2, \b2, #20
+
+	// a += b; d ^= a; d = rol(d, 8);
+	add		\a1, \a1, \b1
+	add		\a2, \a2, \b2
+	eor		\d1, \d1, \a1
+	eor		\d2, \d2, \a2
+	ror		\d1, \d1, #24
+	ror		\d2, \d2, #24
+
+	// c += d; b ^= c; b = rol(b, 7);
+	add		\c1, \c1, \d1
+	add		\c2, \c2, \d2
+	eor		\b1, \b1, \c1
+	eor		\b2, \b2, \c2
+	ror		\b1, \b1, #25
+	ror		\b2, \b2, #25
+#else
 	// a += b; d ^= a; d = rol(d, 16);
 	add		\a1, \a1, \b1, ror #brot
 	add		\a2, \a2, \b2, ror #brot
@@ -97,6 +137,7 @@
 	eor		\b1, \c1, \b1, ror #20
 	eor		\b2, \c2, \b2, ror #20
 	// brot == 32 - 7 == 25
+#endif
 .endm
 
 .macro _doubleround
@@ -113,8 +154,10 @@
 	// quarterrounds: (x2, x6, x10, x14) and (x3, x7, x11, x15)
 	_halfround	X2, X6, X8_X10, X14,  X3, X7, X9_X11, X15
 
+#ifndef CHACHA_EXPLICIT_ROTATE
 	.set brot, 25
 	.set drot, 24
+#endif
 
 	// diagonal round
 
@@ -130,8 +173,10 @@
 .endm
 
 .macro _chacha_permute	nrounds
+#ifndef CHACHA_EXPLICIT_ROTATE
 	.set brot, 0
 	.set drot, 0
+#endif
 	.rept \nrounds / 2
 	 _doubleround
 	.endr
@@ -149,7 +194,7 @@
 	add		sp, #8
 	// Stack: x10-x11 orig_x0-orig_x15 OUT IN LEN
 	// Registers contain x0-x9,x12-x15.
-	// x4-x7 are rotated by 'brot'; x12-x15 are rotated by 'drot'.
+	// On older cores, x4-x7/x12-x15 carry rotated representations here.
 
 	// Free up some registers (r8-r12,r14) by pushing (x8-x9,x12-x15).
 	push		{X8_X10, X9_X11, X12, X13, X14, X15}
@@ -174,7 +219,7 @@
 
 	// Stack: x8-x9 x12-x15 x10-x11 orig_x0-orig_x15 OUT IN LEN
 	// Registers: r0-r7 are x0-x7; r8-r11 are free; r12 is IN; r14 is OUT.
-	// x4-x7 are rotated by 'brot'; x12-x15 are rotated by 'drot'.
+	// On older cores, x4-x7/x12-x15 carry rotated representations here.
 
 	// x0-x3
 	__ldrd		r8, r9, sp, 32
@@ -196,11 +241,21 @@
 	// x4-x7
 	__ldrd		r8, r9, sp, 48
 	__ldrd		r10, r11, sp, 56
+#ifdef CHACHA_EXPLICIT_ROTATE
+	add		X4, r8, X4
+	add		X5, r9, X5
+#else
 	add		X4, r8, X4, ror #brot
 	add		X5, r9, X5, ror #brot
+#endif
 	ldmia		r12!, {X0-X3}
+#ifdef CHACHA_EXPLICIT_ROTATE
+	add		X6, r10, X6
+	add		X7, r11, X7
+#else
 	add		X6, r10, X6, ror #brot
 	add		X7, r11, X7, ror #brot
+#endif
 	_le32_bswap_4x	X4, X5, X6, X7,  r8
 	eor		X4, X4, X0
 	eor		X5, X5, X1
@@ -226,10 +281,17 @@
 	ldmia		r12!, {r0,r1,r6,r7}
 	__ldrd		r8, r9, sp, 48
 	__ldrd		r10, r11, sp, 56
+#ifdef CHACHA_EXPLICIT_ROTATE
+	add		r2, r8, r2		// x12
+	add		r3, r9, r3		// x13
+	add		r4, r10, r4		// x14
+	add		r5, r11, r5		// x15
+#else
 	add		r2, r8, r2, ror #drot	// x12
 	add		r3, r9, r3, ror #drot	// x13
 	add		r4, r10, r4, ror #drot	// x14
 	add		r5, r11, r5, ror #drot	// x15
+#endif
 	_le32_bswap_4x	r2, r3, r4, r5,  r9
 	  ldr		r9, [sp, #72]		// load LEN
 	eor		r2, r2, r0		// x12
@@ -277,7 +339,7 @@
 
 	// Stack: ks0-ks15 x8-x9 x12-x15 x10-x11 orig_x0-orig_x15 OUT IN LEN
 	// Registers: r0-r7 are x0-x7; r8-r11 are free; r12 is IN; r14 is &ks0.
-	// x4-x7 are rotated by 'brot'; x12-x15 are rotated by 'drot'.
+	// On older cores, x4-x7/x12-x15 carry rotated representations here.
 
 	// Save keystream for x0-x3
 	__ldrd		r8, r9, sp, 96
@@ -292,10 +354,20 @@
 	// Save keystream for x4-x7
 	__ldrd		r8, r9, sp, 112
 	__ldrd		r10, r11, sp, 120
+#ifdef CHACHA_EXPLICIT_ROTATE
+	add		X4, r8, X4
+	add		X5, r9, X5
+#else
 	add		X4, r8, X4, ror #brot
 	add		X5, r9, X5, ror #brot
+#endif
+#ifdef CHACHA_EXPLICIT_ROTATE
+	add		X6, r10, X6
+	add		X7, r11, X7
+#else
 	add		X6, r10, X6, ror #brot
 	add		X7, r11, X7, ror #brot
+#endif
 	_le32_bswap_4x	X4, X5, X6, X7,  r8
 	  add		r8, sp, #64
 	stmia		r14!, {X4-X7}
@@ -312,10 +384,17 @@
 	stmia		r14!, {r0,r1,r6,r7}
 	__ldrd		r8, r9, sp, 144
 	__ldrd		r10, r11, sp, 152
+#ifdef CHACHA_EXPLICIT_ROTATE
+	add		r2, r8, r2		// x12
+	add		r3, r9, r3		// x13
+	add		r4, r10, r4		// x14
+	add		r5, r11, r5		// x15
+#else
 	add		r2, r8, r2, ror #drot	// x12
 	add		r3, r9, r3, ror #drot	// x13
 	add		r4, r10, r4, ror #drot	// x14
 	add		r5, r11, r5, ror #drot	// x15
+#endif
 	_le32_bswap_4x	r2, r3, r4, r5,  r9
 	stmia		r14, {r2-r5}
 
@@ -431,11 +510,15 @@ ENTRY(hchacha_block_arm)
 0:	add		sp, #16
 
 	// Fix up rotations of x12-x15
+#ifndef CHACHA_EXPLICIT_ROTATE
 	ror		X12, X12, #drot
 	ror		X13, X13, #drot
+#endif
 	  pop		{r4}			// load 'out'
+#ifndef CHACHA_EXPLICIT_ROTATE
 	ror		X14, X14, #drot
 	ror		X15, X15, #drot
+#endif
 
 	// Store (x0-x3,x12-x15) to 'out'
 	stm		r4, {X0,X1,X2,X3,X12,X13,X14,X15}
