@@ -259,8 +259,12 @@ void mv_cesa_dma_prepare(struct mv_cesa_req *dreq,
 			if (tdma->flags & CESA_TDMA_SRC_IN_SRAM)
 				tdma->src = cpu_to_le32(tdma->src_dma +
 							engine->sram_dma);
-			if ((tdma->flags & CESA_TDMA_TYPE_MSK) == CESA_TDMA_OP)
-				mv_cesa_adjust_op(engine, tdma->op);
+			if ((tdma->flags & CESA_TDMA_TYPE_MSK) == CESA_TDMA_OP) {
+				if (tdma->flags & CESA_TDMA_OP_RAW)
+					mv_cesa_adjust_aead_op(engine, tdma->op);
+				else
+					mv_cesa_adjust_op(engine, tdma->op);
+			}
 			ndescs++;
 		}
 
@@ -283,7 +287,10 @@ void mv_cesa_dma_prepare(struct mv_cesa_req *dreq,
 			tdma->src = cpu_to_le32(tdma->src_dma + engine->sram_dma);
 
 		if ((tdma->flags & CESA_TDMA_TYPE_MSK) == CESA_TDMA_OP) {
-			mv_cesa_adjust_op(engine, tdma->op);
+			if (tdma->flags & CESA_TDMA_OP_RAW)
+				mv_cesa_adjust_aead_op(engine, tdma->op);
+			else
+				mv_cesa_adjust_op(engine, tdma->op);
 
 			if (likely(mv_cesa_op_is_cached(dma, tdma->op)))
 				dma_sync_single_for_device(dev,

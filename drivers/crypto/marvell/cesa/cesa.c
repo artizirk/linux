@@ -236,7 +236,18 @@ static int mv_cesa_add_algs(struct mv_cesa_dev *cesa)
 			goto err_unregister_ahash;
 	}
 
+	for (i = 0; i < cesa->caps->naead_algs; i++) {
+		ret = crypto_register_aead(cesa->caps->aead_algs[i]);
+		if (ret)
+			goto err_unregister_aead;
+	}
+
 	return 0;
+
+err_unregister_aead:
+	for (j = 0; j < i; j++)
+		crypto_unregister_aead(cesa->caps->aead_algs[j]);
+	i = cesa->caps->nahash_algs;
 
 err_unregister_ahash:
 	for (j = 0; j < i; j++)
@@ -253,6 +264,9 @@ err_unregister_crypto:
 static void mv_cesa_remove_algs(struct mv_cesa_dev *cesa)
 {
 	int i;
+
+	for (i = 0; i < cesa->caps->naead_algs; i++)
+		crypto_unregister_aead(cesa->caps->aead_algs[i]);
 
 	for (i = 0; i < cesa->caps->nahash_algs; i++)
 		crypto_unregister_ahash(cesa->caps->ahash_algs[i]);
@@ -295,6 +309,10 @@ static struct ahash_alg *armada_370_ahash_algs[] = {
 	&mv_ahmac_sha256_alg,
 };
 
+static struct aead_alg *kirkwood_aead_algs[] = {
+	&mv_cesa_authenc_hmac_sha1_cbc_aes_alg,
+};
+
 static const struct mv_cesa_caps orion_caps = {
 	.nengines = 1,
 	.cipher_algs = orion_cipher_algs,
@@ -312,6 +330,8 @@ static const struct mv_cesa_caps kirkwood_caps = {
 	.ncipher_algs = ARRAY_SIZE(orion_cipher_algs),
 	.ahash_algs = orion_ahash_algs,
 	.nahash_algs = ARRAY_SIZE(orion_ahash_algs),
+	.aead_algs = kirkwood_aead_algs,
+	.naead_algs = ARRAY_SIZE(kirkwood_aead_algs),
 	.has_tdma = true,
 	.has_para_dis = false,
 	.has_out_rd_en = true,
@@ -323,6 +343,8 @@ static const struct mv_cesa_caps armada_370_caps = {
 	.ncipher_algs = ARRAY_SIZE(armada_370_cipher_algs),
 	.ahash_algs = armada_370_ahash_algs,
 	.nahash_algs = ARRAY_SIZE(armada_370_ahash_algs),
+	.aead_algs = kirkwood_aead_algs,
+	.naead_algs = ARRAY_SIZE(kirkwood_aead_algs),
 	.has_tdma = true,
 	.has_para_dis = true,
 	.has_out_rd_en = false,
@@ -334,6 +356,8 @@ static const struct mv_cesa_caps armada_xp_caps = {
 	.ncipher_algs = ARRAY_SIZE(armada_370_cipher_algs),
 	.ahash_algs = armada_370_ahash_algs,
 	.nahash_algs = ARRAY_SIZE(armada_370_ahash_algs),
+	.aead_algs = kirkwood_aead_algs,
+	.naead_algs = ARRAY_SIZE(kirkwood_aead_algs),
 	.has_tdma = true,
 	.has_para_dis = true,
 	.has_out_rd_en = false,

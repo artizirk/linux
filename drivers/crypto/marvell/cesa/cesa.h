@@ -2,6 +2,7 @@
 #ifndef __MARVELL_CESA_H__
 #define __MARVELL_CESA_H__
 
+#include <crypto/internal/aead.h>
 #include <crypto/internal/hash.h>
 #include <crypto/internal/skcipher.h>
 
@@ -162,6 +163,32 @@
 #define CESA_SA_MAC_OIV_SRAM_OFFSET		0x40
 #define CESA_SA_MAC_DIG_SRAM_OFFSET		0x60
 
+/*
+ * Combined AEAD (authenc) SRAM layout:
+ * /-----------\ 0x00
+ * | ACCEL CFG | 32 B
+ * |-----------| 0x20
+ * | CRYPT KEY | 32 B (AES-128/192/256)
+ * |-----------| 0x40
+ * | CRYPT IV  | 16 B
+ * |-----------| 0x50
+ * | Inner IV  | 20 B + 4 B pad (8-byte aligned)
+ * |-----------| 0x68
+ * | Outer IV  | 20 B + 4 B pad (8-byte aligned)
+ * |-----------| 0x80 (end of 128-byte op_ctx)
+ * | MAC Digest| 20 B + 4 B pad (8-byte aligned)
+ * |-----------| 0x98 (+8 B pad -> 0xa0)
+ * | DATA IN/O | 1888 B (max 1856 B aligned to 64 B)
+ * \-----------/ 0x800
+ */
+#define CESA_SA_AEAD_MAC_IIV_OFFSET		0x50
+#define CESA_SA_AEAD_MAC_OIV_OFFSET		0x68
+#define CESA_SA_AEAD_MAC_DIG_OFFSET		0x80
+#define CESA_SA_AEAD_DATA_OFFSET		0xa0
+#define CESA_SA_AEAD_MAX_SINGLE_SIZE		(cesa_dev->sram_size - \
+						 CESA_SA_AEAD_DATA_OFFSET)
+#define CESA_SA_AEAD_MAX_FRAG_SIZE		((CESA_SA_AEAD_MAX_SINGLE_SIZE) & ~63U)
+
 #define CESA_SA_DESC_CRYPT_DATA(offset)					\
 	cpu_to_le32((CESA_SA_DATA_SRAM_OFFSET + (offset)) |		\
 		    ((CESA_SA_DATA_SRAM_OFFSET + (offset)) << 16))
@@ -254,6 +281,15 @@ struct mv_cesa_hash_op_ctx {
 	__le32 hash[8];
 };
 
+struct mv_cesa_aead_op_ctx {
+	__le32 key[8];
+	u32 iv[4];
+	__be32 inner_iv[5];
+	u32 pad0;
+	__be32 outer_iv[5];
+	u32 pad1;
+};
+
 /**
  * struct mv_cesa_op_ctx - crypto operation context
  * @desc:	CESA descriptor
@@ -266,6 +302,7 @@ struct mv_cesa_op_ctx {
 	union {
 		struct mv_cesa_skcipher_op_ctx skcipher;
 		struct mv_cesa_hash_op_ctx hash;
+		struct mv_cesa_aead_op_ctx aead;
 	} ctx;
 } __aligned(32);
 
@@ -278,8 +315,9 @@ struct mv_cesa_op_ctx {
 #define CESA_TDMA_END_OF_REQ			BIT(29)
 #define CESA_TDMA_BREAK_CHAIN			BIT(28)
 #define CESA_TDMA_SET_STATE			BIT(27)
-#define CESA_TDMA_FAST_SLOT			BIT(26)
-#define CESA_TDMA_TYPE_MSK			GENMASK(25, 0)
+#define CESA_TDMA_OP_RAW			BIT(26)
+#define CESA_TDMA_FAST_SLOT			BIT(25)
+#define CESA_TDMA_TYPE_MSK			GENMASK(24, 0)
 #define CESA_TDMA_DUMMY				0
 #define CESA_TDMA_DATA				1
 #define CESA_TDMA_OP				2
@@ -389,6 +427,8 @@ struct mv_cesa_caps {
 	int ncipher_algs;
 	struct ahash_alg **ahash_algs;
 	int nahash_algs;
+	struct aead_alg **aead_algs;
+	int naead_algs;
 };
 
 #define CESA_TDMA_CACHED_POOL_COUNT		2048
@@ -900,6 +940,28 @@ static inline bool mv_cesa_op_is_cached(struct mv_cesa_dev_dma *dma,
 struct mv_cesa_fast_slot *mv_cesa_fast_slot_alloc(dma_addr_t *dma_handle);
 void mv_cesa_fast_slot_free(struct mv_cesa_fast_slot *slot);
 
+static inline void mv_cesa_adjust_aead_op(struct mv_cesa_engine *engine,
+					  struct mv_cesa_op_ctx *op)
+{
+	u32 offset = engine->sram_dma & CESA_SA_SRAM_MSK;
+
+	if (!offset)
+		return;
+
+	op->desc.enc_p = cpu_to_le32(le32_to_cpu(op->desc.enc_p) +
+				     offset + (offset << 16));
+	op->desc.enc_key_p = cpu_to_le32(le32_to_cpu(op->desc.enc_key_p) +
+					 offset);
+	op->desc.enc_iv = cpu_to_le32(le32_to_cpu(op->desc.enc_iv) +
+				      offset + (offset << 16));
+	op->desc.mac_src_p = cpu_to_le32(le32_to_cpu(op->desc.mac_src_p) +
+					 offset);
+	op->desc.mac_digest = cpu_to_le32(le32_to_cpu(op->desc.mac_digest) +
+					  offset);
+	op->desc.mac_iv = cpu_to_le32(le32_to_cpu(op->desc.mac_iv) +
+				      offset + (offset << 16));
+}
+
 static inline int mv_cesa_dma_process(struct mv_cesa_req *dreq,
 				      u32 status)
 {
@@ -992,6 +1054,8 @@ extern struct skcipher_alg mv_cesa_ecb_des3_ede_alg;
 extern struct skcipher_alg mv_cesa_cbc_des3_ede_alg;
 extern struct skcipher_alg mv_cesa_ecb_aes_alg;
 extern struct skcipher_alg mv_cesa_cbc_aes_alg;
+
+extern struct aead_alg mv_cesa_authenc_hmac_sha1_cbc_aes_alg;
 
 void mv_cesa_engine_enqueue_done_locked(struct mv_cesa_engine *engine,
 				      struct crypto_async_request *req,
