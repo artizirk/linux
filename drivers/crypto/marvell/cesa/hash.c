@@ -277,6 +277,7 @@ static void mv_cesa_ahash_std_step(struct ahash_request *req)
 
 	creq->cache_ptr = new_cache_ptr;
 
+	engine->tdma_configured = false;
 	mv_cesa_set_int_mask(engine, CESA_SA_INT_ACCEL0_DONE);
 	writel_relaxed(CESA_SA_CFG_PARA_DIS, engine->regs + CESA_SA_CFG);
 	WARN_ON(readl(engine->regs + CESA_SA_CMD) &
@@ -352,7 +353,7 @@ static int mv_cesa_ahash_process(struct crypto_async_request *req, u32 status)
 	return mv_cesa_ahash_std_process(ahashreq, status);
 }
 
-static void mv_cesa_ahash_complete(struct crypto_async_request *req)
+static int mv_cesa_ahash_complete(struct crypto_async_request *req)
 {
 	struct ahash_request *ahashreq = ahash_request_cast(req);
 	struct mv_cesa_ahash_req *creq = ahash_request_ctx(ahashreq);
@@ -366,6 +367,13 @@ static void mv_cesa_ahash_complete(struct crypto_async_request *req)
 	    (creq->base.chain.last->flags & CESA_TDMA_TYPE_MSK) ==
 	     CESA_TDMA_RESULT) {
 		const void *data;
+
+		if (likely(mv_cesa_op_is_cached(cesa_dev->dma,
+						creq->base.chain.last->op)))
+			dma_sync_single_for_cpu(cesa_dev->dev,
+						le32_to_cpu(creq->base.chain.last->dst),
+						sizeof(struct mv_cesa_op_ctx),
+						DMA_BIDIRECTIONAL);
 
 		/*
 		 * Result is already in the correct endianness when the SA is
@@ -395,6 +403,8 @@ static void mv_cesa_ahash_complete(struct crypto_async_request *req)
 			}
 		}
 	}
+
+	return 0;
 }
 
 static void mv_cesa_ahash_prepare(struct crypto_async_request *req,

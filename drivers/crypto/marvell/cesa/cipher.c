@@ -11,6 +11,7 @@
 
 #include <crypto/aes.h>
 #include <crypto/internal/des.h>
+#include <crypto/scatterwalk.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 
@@ -116,6 +117,7 @@ static void mv_cesa_skcipher_std_step(struct skcipher_request *req)
 	else
 		memcpy_toio(engine->sram, &sreq->op, sizeof(sreq->op.desc));
 
+	engine->tdma_configured = false;
 	mv_cesa_set_int_mask(engine, CESA_SA_INT_ACCEL0_DONE);
 	writel_relaxed(CESA_SA_CFG_PARA_DIS, engine->regs + CESA_SA_CFG);
 	WARN_ON(readl(engine->regs + CESA_SA_CMD) &
@@ -148,11 +150,16 @@ static int mv_cesa_skcipher_process(struct crypto_async_request *req,
 	struct skcipher_request *skreq = skcipher_request_cast(req);
 	struct mv_cesa_skcipher_req *creq = skcipher_request_ctx(skreq);
 	struct mv_cesa_req *basereq = &creq->base;
+	int res;
 
 	if (mv_cesa_req_get_type(basereq) == CESA_STD_REQ)
 		return mv_cesa_skcipher_std_process(skreq, status);
 
-	return mv_cesa_dma_process(basereq, status);
+	res = mv_cesa_dma_process(basereq, status);
+	if (unlikely(res && res != -EINPROGRESS))
+		creq->dma_err = true;
+
+	return res;
 }
 
 static void mv_cesa_skcipher_step(struct crypto_async_request *req)
@@ -203,11 +210,27 @@ static inline void
 mv_cesa_skcipher_req_cleanup(struct crypto_async_request *req)
 {
 	struct skcipher_request *skreq = skcipher_request_cast(req);
+	struct mv_cesa_skcipher_req *creq = skcipher_request_ctx(skreq);
+	bool is_dma = (mv_cesa_req_get_type(&creq->base) == CESA_DMA_REQ);
 
 	mv_cesa_skcipher_cleanup(skreq);
+
+	if (is_dma && likely(!creq->dma_err)) {
+		unsigned int ivsize =
+			crypto_skcipher_ivsize(crypto_skcipher_reqtfm(skreq));
+
+		if (ivsize) {
+			if (creq->is_decrypt)
+				memcpy(skreq->iv, creq->last_ct, ivsize);
+			else
+				scatterwalk_map_and_copy(skreq->iv, skreq->dst,
+							 skreq->cryptlen - ivsize,
+							 ivsize, 0);
+		}
+	}
 }
 
-static void
+static int
 mv_cesa_skcipher_complete(struct crypto_async_request *req)
 {
 	struct skcipher_request *skreq = skcipher_request_cast(req);
@@ -215,15 +238,12 @@ mv_cesa_skcipher_complete(struct crypto_async_request *req)
 	struct mv_cesa_engine *engine = creq->base.engine;
 	unsigned int ivsize;
 
+	if (mv_cesa_req_get_type(&creq->base) == CESA_DMA_REQ)
+		return 0;
+
 	ivsize = crypto_skcipher_ivsize(crypto_skcipher_reqtfm(skreq));
 
-	if (mv_cesa_req_get_type(&creq->base) == CESA_DMA_REQ) {
-		struct mv_cesa_req *basereq;
-
-		basereq = &creq->base;
-		memcpy(skreq->iv, basereq->chain.last->op->ctx.skcipher.iv,
-		       ivsize);
-	} else if (engine->pool)
+	if (engine->pool)
 		memcpy(skreq->iv,
 		       engine->sram_pool + CESA_SA_CRYPT_IV_SRAM_OFFSET,
 		       ivsize);
@@ -231,6 +251,8 @@ mv_cesa_skcipher_complete(struct crypto_async_request *req)
 		memcpy_fromio(skreq->iv,
 			      engine->sram + CESA_SA_CRYPT_IV_SRAM_OFFSET,
 			      ivsize);
+
+	return 0;
 }
 
 static const struct mv_cesa_req_ops mv_cesa_skcipher_req_ops = {
@@ -311,6 +333,114 @@ static int mv_cesa_des3_ede_setkey(struct crypto_skcipher *cipher,
 	return 0;
 }
 
+static bool mv_cesa_skcipher_build_fast_slot(struct skcipher_request *req,
+					     const struct mv_cesa_op_ctx *op_templ)
+{
+	struct mv_cesa_skcipher_req *creq = skcipher_request_ctx(req);
+	struct mv_cesa_fast_slot *slot;
+	struct mv_cesa_tdma_desc *d;
+	dma_addr_t slot_dma, desc_dma;
+	struct scatterlist *sg;
+	unsigned int idx = 0, rem, sram_off, k;
+
+	slot = mv_cesa_fast_slot_alloc(&slot_dma);
+	if (unlikely(!slot))
+		return false;
+
+	memcpy(&slot->op, op_templ, CESA_SA_SKCIPHER_OP_SIZE);
+	mv_cesa_set_crypt_op_len(&slot->op, req->cryptlen);
+
+	desc_dma = slot_dma + offsetof(struct mv_cesa_fast_slot, descs[0]);
+
+	d = &slot->descs[idx++];
+	d->byte_cnt = cpu_to_le32(CESA_SA_SKCIPHER_OP_SIZE | BIT(31));
+	d->src = cpu_to_le32(slot_dma);
+	d->dst_dma = CESA_SA_CFG_SRAM_OFFSET;
+	d->cur_dma = desc_dma;
+	d->op = &slot->op;
+	d->flags = CESA_TDMA_DST_IN_SRAM | CESA_TDMA_OP | CESA_TDMA_FAST_SLOT;
+
+	sg = req->src;
+	rem = req->cryptlen;
+	sram_off = CESA_SA_DATA_SRAM_OFFSET;
+	while (rem && sg) {
+		unsigned int sglen = sg_dma_len(sg);
+		unsigned int chunk;
+
+		if (unlikely(!sglen)) {
+			sg = sg_next(sg);
+			continue;
+		}
+		chunk = min(rem, sglen);
+		if (unlikely(idx >= CESA_FAST_SLOT_MAX_DESCS - 2))
+			goto fail_slot;
+		d = &slot->descs[idx++];
+		d->byte_cnt = cpu_to_le32(chunk | BIT(31));
+		d->src = cpu_to_le32(sg_dma_address(sg));
+		d->dst_dma = sram_off;
+		d->cur_dma = desc_dma + (idx - 1) * sizeof(*d);
+		d->op = NULL;
+		d->flags = CESA_TDMA_DST_IN_SRAM | CESA_TDMA_DATA;
+		sram_off += chunk;
+		rem -= chunk;
+		sg = sg_next(sg);
+	}
+	if (unlikely(rem))
+		goto fail_slot;
+
+	d = &slot->descs[idx++];
+	d->byte_cnt = 0;
+	d->src = 0;
+	d->dst = 0;
+	d->cur_dma = desc_dma + (idx - 1) * sizeof(*d);
+	d->op = NULL;
+	d->flags = CESA_TDMA_DUMMY;
+
+	sg = req->dst;
+	rem = req->cryptlen;
+	sram_off = CESA_SA_DATA_SRAM_OFFSET;
+	while (rem && sg) {
+		unsigned int sglen = sg_dma_len(sg);
+		unsigned int chunk;
+
+		if (unlikely(!sglen)) {
+			sg = sg_next(sg);
+			continue;
+		}
+		chunk = min(rem, sglen);
+		if (unlikely(idx >= CESA_FAST_SLOT_MAX_DESCS))
+			goto fail_slot;
+		d = &slot->descs[idx++];
+		d->byte_cnt = cpu_to_le32(chunk | BIT(31));
+		d->src_dma = sram_off;
+		d->dst = cpu_to_le32(sg_dma_address(sg));
+		d->cur_dma = desc_dma + (idx - 1) * sizeof(*d);
+		d->op = NULL;
+		d->flags = CESA_TDMA_SRC_IN_SRAM | CESA_TDMA_DATA;
+		sram_off += chunk;
+		rem -= chunk;
+		sg = sg_next(sg);
+	}
+	if (unlikely(rem))
+		goto fail_slot;
+
+	for (k = 0; k < idx - 1; k++) {
+		slot->descs[k].next = &slot->descs[k + 1];
+		slot->descs[k].next_dma = cpu_to_le32(slot->descs[k + 1].cur_dma);
+	}
+	slot->descs[idx - 1].next = NULL;
+	slot->descs[idx - 1].next_dma = 0;
+	slot->descs[idx - 1].flags |= CESA_TDMA_END_OF_REQ;
+
+	creq->base.chain.first = &slot->descs[0];
+	creq->base.chain.last = &slot->descs[idx - 1];
+	return true;
+
+fail_slot:
+	mv_cesa_fast_slot_free(slot);
+	return false;
+}
+
 static int mv_cesa_skcipher_dma_req_init(struct skcipher_request *req,
 					 const struct mv_cesa_op_ctx *op_templ)
 {
@@ -319,11 +449,20 @@ static int mv_cesa_skcipher_dma_req_init(struct skcipher_request *req,
 		      GFP_KERNEL : GFP_ATOMIC;
 	struct mv_cesa_req *basereq = &creq->base;
 	struct mv_cesa_skcipher_dma_iter iter;
+	unsigned int ivsize = crypto_skcipher_ivsize(crypto_skcipher_reqtfm(req));
+	unsigned int prev_op_len = 0;
 	bool skip_ctx = false;
 	int ret;
 
 	basereq->chain.first = NULL;
 	basereq->chain.last = NULL;
+	creq->dma_err = false;
+	creq->is_decrypt = !!(mv_cesa_get_op_cfg(op_templ) &
+			      CESA_SA_DESC_CFG_DIR_DEC);
+
+	if (ivsize && creq->is_decrypt)
+		scatterwalk_map_and_copy(creq->last_ct, req->src,
+					 req->cryptlen - ivsize, ivsize, 0);
 
 	if (req->src != req->dst) {
 		ret = dma_map_sg(cesa_dev->dev, req->src, creq->src_nents,
@@ -344,21 +483,30 @@ static int mv_cesa_skcipher_dma_req_init(struct skcipher_request *req,
 			return -ENOMEM;
 	}
 
+	if (req->cryptlen <= CESA_SA_SRAM_PAYLOAD_SIZE &&
+	    creq->src_nents + creq->dst_nents <= 6 &&
+	    mv_cesa_skcipher_build_fast_slot(req, op_templ))
+		return 0;
+
 	mv_cesa_tdma_desc_iter_init(&basereq->chain);
 	mv_cesa_skcipher_req_iter_init(&iter, req);
 
 	do {
-		struct mv_cesa_op_ctx *op;
+		if (!skip_ctx || iter.base.op_len != prev_op_len) {
+			struct mv_cesa_op_ctx *op;
+			unsigned int op_sz = skip_ctx ? sizeof(op->desc) :
+						CESA_SA_SKCIPHER_OP_SIZE;
 
-		op = mv_cesa_dma_add_op(&basereq->chain, op_templ, skip_ctx,
-					flags);
-		if (IS_ERR(op)) {
-			ret = PTR_ERR(op);
-			goto err_free_tdma;
+			op = mv_cesa_dma_add_op_sz(&basereq->chain, op_templ,
+						   op_sz, 0, flags);
+			if (IS_ERR(op)) {
+				ret = PTR_ERR(op);
+				goto err_free_tdma;
+			}
+			skip_ctx = true;
+			prev_op_len = iter.base.op_len;
+			mv_cesa_set_crypt_op_len(op, iter.base.op_len);
 		}
-		skip_ctx = true;
-
-		mv_cesa_set_crypt_op_len(op, iter.base.op_len);
 
 		/* Add input transfers */
 		ret = mv_cesa_dma_add_op_transfers(&basereq->chain, &iter.base,
@@ -378,15 +526,6 @@ static int mv_cesa_skcipher_dma_req_init(struct skcipher_request *req,
 			goto err_free_tdma;
 
 	} while (mv_cesa_skcipher_req_iter_next_op(&iter));
-
-	/* Add output data for IV */
-	ret = mv_cesa_dma_add_result_op(&basereq->chain,
-					CESA_SA_CFG_SRAM_OFFSET,
-					CESA_SA_DATA_SRAM_OFFSET,
-					CESA_TDMA_SRC_IN_SRAM, flags);
-
-	if (ret)
-		goto err_free_tdma;
 
 	basereq->chain.last->flags |= CESA_TDMA_END_OF_REQ;
 

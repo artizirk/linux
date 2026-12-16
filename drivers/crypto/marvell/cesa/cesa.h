@@ -7,6 +7,7 @@
 
 #include <linux/dma-direction.h>
 #include <linux/dmapool.h>
+#include <linux/interrupt.h>
 
 #define CESA_ENGINE_OFF(i)			(((i) * 0x2000))
 
@@ -266,7 +267,10 @@ struct mv_cesa_op_ctx {
 		struct mv_cesa_skcipher_op_ctx skcipher;
 		struct mv_cesa_hash_op_ctx hash;
 	} ctx;
-};
+} __aligned(32);
+
+#define CESA_SA_SKCIPHER_OP_SIZE	(offsetof(struct mv_cesa_op_ctx, ctx.skcipher) + \
+					 sizeof(struct mv_cesa_skcipher_op_ctx))
 
 /* TDMA descriptor flags */
 #define CESA_TDMA_DST_IN_SRAM			BIT(31)
@@ -274,7 +278,8 @@ struct mv_cesa_op_ctx {
 #define CESA_TDMA_END_OF_REQ			BIT(29)
 #define CESA_TDMA_BREAK_CHAIN			BIT(28)
 #define CESA_TDMA_SET_STATE			BIT(27)
-#define CESA_TDMA_TYPE_MSK			GENMASK(26, 0)
+#define CESA_TDMA_FAST_SLOT			BIT(26)
+#define CESA_TDMA_TYPE_MSK			GENMASK(25, 0)
 #define CESA_TDMA_DUMMY				0
 #define CESA_TDMA_DATA				1
 #define CESA_TDMA_OP				2
@@ -316,7 +321,7 @@ struct mv_cesa_tdma_desc {
 		void *data;
 	};
 	u32 flags;
-};
+} __aligned(32);
 
 /**
  * struct mv_cesa_sg_dma_iter - scatter-gather iterator
@@ -378,28 +383,58 @@ struct mv_cesa_engine;
 struct mv_cesa_caps {
 	int nengines;
 	bool has_tdma;
+	bool has_para_dis;
+	bool has_out_rd_en;
 	struct skcipher_alg **cipher_algs;
 	int ncipher_algs;
 	struct ahash_alg **ahash_algs;
 	int nahash_algs;
 };
 
-/**
- * struct mv_cesa_dev_dma - DMA pools
- * @tdma_desc_pool:	TDMA desc pool
- * @op_pool:		crypto operation pool
- * @cache_pool:		data cache pool (used by hash implementation when the
- *			hash request is smaller than the hash block size)
- * @padding_pool:	padding pool (used by hash implementation when hardware
- *			padding cannot be used)
- *
- * Structure containing the different DMA pools used by this driver.
+#define CESA_TDMA_CACHED_POOL_COUNT		2048
+#define CESA_OP_CACHED_POOL_COUNT		256
+#define CESA_FAST_SLOT_COUNT			256
+#define CESA_FAST_SLOT_MAX_DESCS		8
+#define CESA_MAX_CHAIN_REQS			32
+#define CESA_DONE_RING_SIZE			512
+#define CESA_DONE_RING_MASK			(CESA_DONE_RING_SIZE - 1)
+
+/*
+ * Contiguous cached fast slot: 1 op_ctx (128 B) + 8 TDMA descriptors (256 B)
+ * = 384 B (12 exact 32-byte Feroceon cache lines). Allows single-chunk requests
+ * (all standard MTU IPsec packets & <=1920 B ciphers) to allocate, cache-sync,
+ * and free in a single operation.
  */
+struct mv_cesa_fast_slot {
+	struct mv_cesa_op_ctx op;
+	struct mv_cesa_tdma_desc descs[CESA_FAST_SLOT_MAX_DESCS];
+};
+
+struct mv_cesa_done_entry {
+	struct crypto_async_request *req;
+	int res;
+	bool is_backlog;
+};
+
 struct mv_cesa_dev_dma {
 	struct dma_pool *tdma_desc_pool;
 	struct dma_pool *op_pool;
 	struct dma_pool *cache_pool;
 	struct dma_pool *padding_pool;
+
+	/* Cached descriptor & op pools (zero uncached alloc/write overhead) */
+	spinlock_t pool_lock;
+	struct mv_cesa_tdma_desc *tdma_pool_base;
+	dma_addr_t tdma_pool_dma;
+	struct mv_cesa_tdma_desc *tdma_free_head;
+	struct mv_cesa_op_ctx *op_pool_base;
+	dma_addr_t op_pool_dma;
+	void *op_free_head;
+
+	/* Contiguous fast slots for single-chunk requests */
+	struct mv_cesa_fast_slot *fast_slot_base;
+	dma_addr_t fast_slot_dma;
+	void *fast_slot_free_head;
 };
 
 /**
@@ -448,7 +483,13 @@ struct mv_cesa_engine {
 	atomic_t load;
 	struct mv_cesa_tdma_chain chain_hw;
 	struct mv_cesa_tdma_chain chain_sw;
-	struct list_head complete_queue;
+	unsigned int chain_sw_reqs;
+	struct mv_cesa_done_entry done_ring[CESA_DONE_RING_SIZE];
+	unsigned int done_head;
+	unsigned int done_tail;
+	struct tasklet_struct complete_tasklet;
+	bool rearm_deferred;
+	bool tdma_configured;
 	int irq;
 };
 
@@ -487,7 +528,7 @@ struct mv_cesa_req_ops {
 	int (*process)(struct crypto_async_request *req, u32 status);
 	void (*step)(struct crypto_async_request *req);
 	void (*cleanup)(struct crypto_async_request *req);
-	void (*complete)(struct crypto_async_request *req);
+	int (*complete)(struct crypto_async_request *req);
 };
 
 /**
@@ -577,6 +618,9 @@ struct mv_cesa_skcipher_req {
 	struct mv_cesa_skcipher_std_req std;
 	int src_nents;
 	int dst_nents;
+	u8 last_ct[16];
+	bool is_decrypt;
+	bool dma_err;
 };
 
 /**
@@ -631,26 +675,11 @@ struct mv_cesa_ahash_req {
 
 extern struct mv_cesa_dev *cesa_dev;
 
-
-static inline void
-mv_cesa_engine_enqueue_complete_request(struct mv_cesa_engine *engine,
-					struct crypto_async_request *req)
+static inline unsigned int
+mv_cesa_done_ring_free(const struct mv_cesa_engine *engine)
 {
-	list_add_tail(&req->list, &engine->complete_queue);
-}
-
-static inline struct crypto_async_request *
-mv_cesa_engine_dequeue_complete_request(struct mv_cesa_engine *engine)
-{
-	struct crypto_async_request *req;
-
-	req = list_first_entry_or_null(&engine->complete_queue,
-				       struct crypto_async_request,
-				       list);
-	if (req)
-		list_del(&req->list);
-
-	return req;
+	return CESA_DONE_RING_SIZE - 1 -
+	       ((engine->done_head - engine->done_tail) & CESA_DONE_RING_MASK);
 }
 
 
@@ -830,6 +859,47 @@ static inline bool mv_cesa_req_dma_iter_next_op(struct mv_cesa_dma_iter *iter)
 
 void mv_cesa_dma_step(struct mv_cesa_req *dreq);
 
+static inline bool mv_cesa_tdma_is_from_pool(struct mv_cesa_dev_dma *dma,
+					     const void *ptr)
+{
+	return dma->tdma_pool_base &&
+	       ptr >= (const void *)dma->tdma_pool_base &&
+	       ptr < (const void *)(dma->tdma_pool_base +
+				    CESA_TDMA_CACHED_POOL_COUNT);
+}
+
+static inline bool mv_cesa_op_is_from_pool(struct mv_cesa_dev_dma *dma,
+					   const void *ptr)
+{
+	return dma->op_pool_base &&
+	       ptr >= (const void *)dma->op_pool_base &&
+	       ptr < (const void *)(dma->op_pool_base +
+				    CESA_OP_CACHED_POOL_COUNT);
+}
+
+static inline bool mv_cesa_tdma_is_cached(struct mv_cesa_dev_dma *dma,
+					  const void *ptr)
+{
+	return mv_cesa_tdma_is_from_pool(dma, ptr) ||
+	       (dma->fast_slot_base &&
+		ptr >= (const void *)dma->fast_slot_base &&
+		ptr < (const void *)(dma->fast_slot_base +
+				     CESA_FAST_SLOT_COUNT));
+}
+
+static inline bool mv_cesa_op_is_cached(struct mv_cesa_dev_dma *dma,
+					const void *ptr)
+{
+	return mv_cesa_op_is_from_pool(dma, ptr) ||
+	       (dma->fast_slot_base &&
+		ptr >= (const void *)dma->fast_slot_base &&
+		ptr < (const void *)(dma->fast_slot_base +
+				     CESA_FAST_SLOT_COUNT));
+}
+
+struct mv_cesa_fast_slot *mv_cesa_fast_slot_alloc(dma_addr_t *dma_handle);
+void mv_cesa_fast_slot_free(struct mv_cesa_fast_slot *slot);
+
 static inline int mv_cesa_dma_process(struct mv_cesa_req *dreq,
 				      u32 status)
 {
@@ -858,6 +928,12 @@ mv_cesa_tdma_desc_iter_init(struct mv_cesa_tdma_chain *chain)
 
 int mv_cesa_dma_add_result_op(struct mv_cesa_tdma_chain *chain, dma_addr_t src,
 			  u32 size, u32 flags, gfp_t gfp_flags);
+
+struct mv_cesa_op_ctx *mv_cesa_dma_add_op_sz(struct mv_cesa_tdma_chain *chain,
+					     const struct mv_cesa_op_ctx *op_templ,
+					     unsigned int size,
+					     u32 extra_flags,
+					     gfp_t flags);
 
 struct mv_cesa_op_ctx *mv_cesa_dma_add_op(struct mv_cesa_tdma_chain *chain,
 					const struct mv_cesa_op_ctx *op_templ,
@@ -916,5 +992,9 @@ extern struct skcipher_alg mv_cesa_ecb_des3_ede_alg;
 extern struct skcipher_alg mv_cesa_cbc_des3_ede_alg;
 extern struct skcipher_alg mv_cesa_ecb_aes_alg;
 extern struct skcipher_alg mv_cesa_cbc_aes_alg;
+
+void mv_cesa_engine_enqueue_done_locked(struct mv_cesa_engine *engine,
+				      struct crypto_async_request *req,
+				      int res, bool is_backlog);
 
 #endif /* __MARVELL_CESA_H__ */

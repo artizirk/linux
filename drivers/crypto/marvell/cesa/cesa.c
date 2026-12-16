@@ -31,7 +31,7 @@
 #include "cesa.h"
 
 /* Limit of the crypto queue before reaching the backlog */
-#define CESA_CRYPTO_DEFAULT_MAX_QLEN 128
+#define CESA_CRYPTO_DEFAULT_MAX_QLEN 256
 
 struct mv_cesa_dev *cesa_dev;
 
@@ -44,142 +44,179 @@ mv_cesa_dequeue_req_locked(struct mv_cesa_engine *engine,
 	return crypto_dequeue_request(&engine->queue);
 }
 
-static void mv_cesa_rearm_engine(struct mv_cesa_engine *engine)
+void mv_cesa_engine_enqueue_done_locked(struct mv_cesa_engine *engine,
+				      struct crypto_async_request *req,
+				      int res, bool is_backlog)
+{
+	unsigned int head = engine->done_head;
+
+	engine->done_ring[head].req = req;
+	engine->done_ring[head].res = res;
+	engine->done_ring[head].is_backlog = is_backlog;
+	engine->done_head = (head + 1) & CESA_DONE_RING_MASK;
+}
+
+static void mv_cesa_rearm_engine_locked(struct mv_cesa_engine *engine)
 {
 	struct crypto_async_request *req = NULL, *backlog = NULL;
 	struct mv_cesa_ctx *ctx;
 
+	if (engine->req)
+		return;
 
-	spin_lock_bh(&engine->lock);
-	if (!engine->req) {
-		req = mv_cesa_dequeue_req_locked(engine, &backlog);
-		engine->req = req;
+	if (unlikely(mv_cesa_done_ring_free(engine) < 2 * CESA_MAX_CHAIN_REQS)) {
+		engine->rearm_deferred = true;
+		return;
 	}
-	spin_unlock_bh(&engine->lock);
+
+	engine->rearm_deferred = false;
+	req = mv_cesa_dequeue_req_locked(engine, &backlog);
+	engine->req = req;
 
 	if (!req)
 		return;
 
 	if (backlog)
-		crypto_request_complete(backlog, -EINPROGRESS);
+		mv_cesa_engine_enqueue_done_locked(engine, backlog,
+						   -EINPROGRESS, true);
 
 	ctx = crypto_tfm_ctx(req->tfm);
 	ctx->ops->step(req);
 }
 
-static int mv_cesa_std_process(struct mv_cesa_engine *engine, u32 status)
+static int mv_cesa_std_process_locked(struct mv_cesa_engine *engine, u32 status)
 {
 	struct crypto_async_request *req;
 	struct mv_cesa_ctx *ctx;
-	int res;
+	int res, cret;
 
 	req = engine->req;
 	ctx = crypto_tfm_ctx(req->tfm);
 	res = ctx->ops->process(req, status);
 
 	if (res == 0) {
-		ctx->ops->complete(req);
-		mv_cesa_engine_enqueue_complete_request(engine, req);
+		cret = ctx->ops->complete(req);
+		mv_cesa_engine_enqueue_done_locked(engine, req, cret, false);
 	} else if (res == -EINPROGRESS) {
 		ctx->ops->step(req);
+	} else {
+		mv_cesa_engine_enqueue_done_locked(engine, req, res, false);
 	}
 
 	return res;
 }
 
-static int mv_cesa_int_process(struct mv_cesa_engine *engine, u32 status)
+static void mv_cesa_complete_tasklet(struct tasklet_struct *t)
 {
-	if (engine->chain_hw.first && engine->chain_hw.last)
-		return mv_cesa_tdma_process(engine, status);
+	struct mv_cesa_engine *engine = from_tasklet(engine, t,
+						     complete_tasklet);
+	unsigned long flags;
 
-	return mv_cesa_std_process(engine, status);
+	while (true) {
+		struct mv_cesa_done_entry entry;
+		struct mv_cesa_ctx *ctx;
+
+		spin_lock_irqsave(&engine->lock, flags);
+		if (engine->done_tail == engine->done_head) {
+			if (unlikely(engine->rearm_deferred && !engine->req)) {
+				mv_cesa_rearm_engine_locked(engine);
+				if (engine->done_tail != engine->done_head) {
+					spin_unlock_irqrestore(&engine->lock,
+							       flags);
+					continue;
+				}
+			}
+			spin_unlock_irqrestore(&engine->lock, flags);
+			break;
+		}
+		entry = engine->done_ring[engine->done_tail];
+		engine->done_tail = (engine->done_tail + 1) &
+				    CESA_DONE_RING_MASK;
+		spin_unlock_irqrestore(&engine->lock, flags);
+
+		if (unlikely(entry.is_backlog)) {
+			crypto_request_complete(entry.req, entry.res);
+			continue;
+		}
+
+		ctx = crypto_tfm_ctx(entry.req->tfm);
+		ctx->ops->cleanup(entry.req);
+		crypto_request_complete(entry.req, entry.res);
+	}
 }
 
-static inline void
-mv_cesa_complete_req(struct mv_cesa_ctx *ctx, struct crypto_async_request *req,
-		     int res)
-{
-	ctx->ops->cleanup(req);
-	local_bh_disable();
-	crypto_request_complete(req, res);
-	local_bh_enable();
-}
-
-static irqreturn_t mv_cesa_int(int irq, void *priv)
+static irqreturn_t mv_cesa_irq(int irq, void *priv)
 {
 	struct mv_cesa_engine *engine = priv;
-	struct crypto_async_request *req;
-	struct mv_cesa_ctx *ctx;
+	unsigned long flags;
 	u32 status, mask;
-	irqreturn_t ret = IRQ_NONE;
+	bool handled = false;
+	bool need_tasklet = false;
+
+	spin_lock_irqsave(&engine->lock, flags);
 
 	while (true) {
 		int res;
 
 		mask = mv_cesa_get_int_mask(engine);
-		status = readl(engine->regs + CESA_SA_INT_STATUS);
+		status = readl_relaxed(engine->regs + CESA_SA_INT_STATUS);
 
 		if (!(status & mask))
 			break;
 
-		/*
-		 * TODO: avoid clearing the FPGA_INT_STATUS if this not
-		 * relevant on some platforms.
-		 */
-		writel(~status, engine->regs + CESA_SA_FPGA_INT_STATUS);
+		if (!engine->cesa->caps->has_tdma)
+			writel_relaxed(~status,
+				       engine->regs + CESA_SA_FPGA_INT_STATUS);
 		writel(~status, engine->regs + CESA_SA_INT_STATUS);
 
-		/* Process fetched requests */
-		res = mv_cesa_int_process(engine, status & mask);
-		ret = IRQ_HANDLED;
+		handled = true;
 
-		spin_lock_bh(&engine->lock);
-		req = engine->req;
-		if (res != -EINPROGRESS)
+		if (likely(engine->chain_hw.first && engine->chain_hw.last))
+			res = mv_cesa_tdma_process(engine, status & mask);
+		else if (likely(engine->req))
+			res = mv_cesa_std_process_locked(engine, status & mask);
+		else
+			continue;
+
+		if (res != -EINPROGRESS) {
 			engine->req = NULL;
-		spin_unlock_bh(&engine->lock);
-
-		ctx = crypto_tfm_ctx(req->tfm);
-
-		if (res && res != -EINPROGRESS)
-			mv_cesa_complete_req(ctx, req, res);
-
-		/* Launch the next pending request */
-		mv_cesa_rearm_engine(engine);
-
-		/* Iterate over the complete queue */
-		while (true) {
-			req = mv_cesa_engine_dequeue_complete_request(engine);
-			if (!req)
-				break;
-
-			ctx = crypto_tfm_ctx(req->tfm);
-			mv_cesa_complete_req(ctx, req, 0);
+			mv_cesa_rearm_engine_locked(engine);
 		}
 	}
 
-	return ret;
+	need_tasklet = (engine->done_head != engine->done_tail);
+	spin_unlock_irqrestore(&engine->lock, flags);
+
+	if (likely(need_tasklet))
+		tasklet_hi_schedule(&engine->complete_tasklet);
+
+	return handled ? IRQ_HANDLED : IRQ_NONE;
 }
 
 int mv_cesa_queue_req(struct crypto_async_request *req,
 		      struct mv_cesa_req *creq)
 {
 	int ret;
+	unsigned long flags;
 	struct mv_cesa_engine *engine = creq->engine;
+	bool has_done = false;
 
-	spin_lock_bh(&engine->lock);
+	spin_lock_irqsave(&engine->lock, flags);
 	ret = crypto_enqueue_request(&engine->queue, req);
 	if ((mv_cesa_req_get_type(creq) == CESA_DMA_REQ) &&
 	    (ret == -EINPROGRESS || ret == -EBUSY))
 		mv_cesa_tdma_chain(engine, creq);
-	spin_unlock_bh(&engine->lock);
 
-	if (ret != -EINPROGRESS)
-		return ret;
+	if (ret == -EINPROGRESS) {
+		mv_cesa_rearm_engine_locked(engine);
+		has_done = (engine->done_head != engine->done_tail);
+	}
+	spin_unlock_irqrestore(&engine->lock, flags);
 
-	mv_cesa_rearm_engine(engine);
+	if (unlikely(has_done))
+		tasklet_hi_schedule(&engine->complete_tasklet);
 
-	return -EINPROGRESS;
+	return ret;
 }
 
 static int mv_cesa_add_algs(struct mv_cesa_dev *cesa)
@@ -265,6 +302,8 @@ static const struct mv_cesa_caps orion_caps = {
 	.ahash_algs = orion_ahash_algs,
 	.nahash_algs = ARRAY_SIZE(orion_ahash_algs),
 	.has_tdma = false,
+	.has_para_dis = false,
+	.has_out_rd_en = false,
 };
 
 static const struct mv_cesa_caps kirkwood_caps = {
@@ -274,6 +313,8 @@ static const struct mv_cesa_caps kirkwood_caps = {
 	.ahash_algs = orion_ahash_algs,
 	.nahash_algs = ARRAY_SIZE(orion_ahash_algs),
 	.has_tdma = true,
+	.has_para_dis = false,
+	.has_out_rd_en = true,
 };
 
 static const struct mv_cesa_caps armada_370_caps = {
@@ -283,6 +324,8 @@ static const struct mv_cesa_caps armada_370_caps = {
 	.ahash_algs = armada_370_ahash_algs,
 	.nahash_algs = ARRAY_SIZE(armada_370_ahash_algs),
 	.has_tdma = true,
+	.has_para_dis = true,
+	.has_out_rd_en = false,
 };
 
 static const struct mv_cesa_caps armada_xp_caps = {
@@ -292,6 +335,8 @@ static const struct mv_cesa_caps armada_xp_caps = {
 	.ahash_algs = armada_370_ahash_algs,
 	.nahash_algs = ARRAY_SIZE(armada_370_ahash_algs),
 	.has_tdma = true,
+	.has_para_dis = true,
+	.has_out_rd_en = false,
 };
 
 static const struct of_device_id mv_cesa_of_match_table[] = {
@@ -329,10 +374,48 @@ mv_cesa_conf_mbus_windows(struct mv_cesa_engine *engine,
 	}
 }
 
+static void mv_cesa_release_cached_pools(void *data)
+{
+	struct mv_cesa_dev *cesa = data;
+	struct mv_cesa_dev_dma *dma = cesa->dma;
+
+	if (!dma)
+		return;
+
+	if (dma->fast_slot_base) {
+		dma_unmap_single(cesa->dev, dma->fast_slot_dma,
+				 CESA_FAST_SLOT_COUNT *
+				 sizeof(struct mv_cesa_fast_slot),
+				 DMA_BIDIRECTIONAL);
+		kfree(dma->fast_slot_base);
+		dma->fast_slot_base = NULL;
+	}
+
+	if (dma->op_pool_base) {
+		dma_unmap_single(cesa->dev, dma->op_pool_dma,
+				 CESA_OP_CACHED_POOL_COUNT *
+				 sizeof(struct mv_cesa_op_ctx),
+				 DMA_BIDIRECTIONAL);
+		kfree(dma->op_pool_base);
+		dma->op_pool_base = NULL;
+	}
+
+	if (dma->tdma_pool_base) {
+		dma_unmap_single(cesa->dev, dma->tdma_pool_dma,
+				 CESA_TDMA_CACHED_POOL_COUNT *
+				 sizeof(struct mv_cesa_tdma_desc),
+				 DMA_TO_DEVICE);
+		kfree(dma->tdma_pool_base);
+		dma->tdma_pool_base = NULL;
+	}
+}
+
 static int mv_cesa_dev_dma_init(struct mv_cesa_dev *cesa)
 {
 	struct device *dev = cesa->dev;
 	struct mv_cesa_dev_dma *dma;
+	size_t tdma_sz, op_sz;
+	int i, ret;
 
 	if (!cesa->caps->has_tdma)
 		return 0;
@@ -340,6 +423,8 @@ static int mv_cesa_dev_dma_init(struct mv_cesa_dev *cesa)
 	dma = devm_kzalloc_obj(dev, *dma);
 	if (!dma)
 		return -ENOMEM;
+
+	spin_lock_init(&dma->pool_lock);
 
 	dma->tdma_desc_pool = dmam_pool_create("tdma_desc", dev,
 					sizeof(struct mv_cesa_tdma_desc),
@@ -362,6 +447,67 @@ static int mv_cesa_dev_dma_init(struct mv_cesa_dev *cesa)
 		return -ENOMEM;
 
 	cesa->dma = dma;
+
+	/* Pre-allocate cached descriptor and op pools (32B & 128B aligned) */
+	tdma_sz = CESA_TDMA_CACHED_POOL_COUNT * sizeof(struct mv_cesa_tdma_desc);
+	op_sz = CESA_OP_CACHED_POOL_COUNT * sizeof(struct mv_cesa_op_ctx);
+
+	dma->tdma_pool_base = kmalloc(tdma_sz, GFP_KERNEL);
+	if (dma->tdma_pool_base) {
+		dma->tdma_pool_dma = dma_map_single(dev, dma->tdma_pool_base,
+						    tdma_sz, DMA_TO_DEVICE);
+		if (dma_mapping_error(dev, dma->tdma_pool_dma)) {
+			kfree(dma->tdma_pool_base);
+			dma->tdma_pool_base = NULL;
+		} else {
+			for (i = 0; i < CESA_TDMA_CACHED_POOL_COUNT - 1; i++)
+				dma->tdma_pool_base[i].next =
+					&dma->tdma_pool_base[i + 1];
+			dma->tdma_pool_base[CESA_TDMA_CACHED_POOL_COUNT - 1].next = NULL;
+			dma->tdma_free_head = &dma->tdma_pool_base[0];
+		}
+	}
+
+	dma->op_pool_base = kmalloc(op_sz, GFP_KERNEL);
+	if (dma->op_pool_base) {
+		dma->op_pool_dma = dma_map_single(dev, dma->op_pool_base,
+						  op_sz, DMA_BIDIRECTIONAL);
+		if (dma_mapping_error(dev, dma->op_pool_dma)) {
+			kfree(dma->op_pool_base);
+			dma->op_pool_base = NULL;
+		} else {
+			for (i = 0; i < CESA_OP_CACHED_POOL_COUNT - 1; i++)
+				*(void **)&dma->op_pool_base[i] =
+					&dma->op_pool_base[i + 1];
+			*(void **)&dma->op_pool_base[CESA_OP_CACHED_POOL_COUNT - 1] = NULL;
+			dma->op_free_head = &dma->op_pool_base[0];
+		}
+	}
+
+	dma->fast_slot_base = kmalloc(CESA_FAST_SLOT_COUNT *
+				      sizeof(struct mv_cesa_fast_slot),
+				      GFP_KERNEL);
+	if (dma->fast_slot_base) {
+		size_t slot_sz = CESA_FAST_SLOT_COUNT *
+				 sizeof(struct mv_cesa_fast_slot);
+
+		dma->fast_slot_dma = dma_map_single(dev, dma->fast_slot_base,
+						    slot_sz, DMA_BIDIRECTIONAL);
+		if (dma_mapping_error(dev, dma->fast_slot_dma)) {
+			kfree(dma->fast_slot_base);
+			dma->fast_slot_base = NULL;
+		} else {
+			for (i = 0; i < CESA_FAST_SLOT_COUNT - 1; i++)
+				*(void **)&dma->fast_slot_base[i] =
+					&dma->fast_slot_base[i + 1];
+			*(void **)&dma->fast_slot_base[CESA_FAST_SLOT_COUNT - 1] = NULL;
+			dma->fast_slot_free_head = &dma->fast_slot_base[0];
+		}
+	}
+
+	ret = devm_add_action_or_reset(dev, mv_cesa_release_cached_pools, cesa);
+	if (ret)
+		return ret;
 
 	return 0;
 }
@@ -509,10 +655,11 @@ static int mv_cesa_probe(struct platform_device *pdev)
 		writel(engine->sram_dma & CESA_SA_SRAM_MSK,
 		       engine->regs + CESA_SA_DESC_P0);
 
-		ret = devm_request_threaded_irq(dev, irq, NULL, mv_cesa_int,
-						IRQF_ONESHOT,
-						dev_name(&pdev->dev),
-						engine);
+		tasklet_setup(&engine->complete_tasklet,
+			      mv_cesa_complete_tasklet);
+
+		ret = devm_request_irq(dev, irq, mv_cesa_irq, 0,
+				       dev_name(&pdev->dev), engine);
 		if (ret)
 			return ret;
 
@@ -522,7 +669,11 @@ static int mv_cesa_probe(struct platform_device *pdev)
 
 		crypto_init_queue(&engine->queue, CESA_CRYPTO_DEFAULT_MAX_QLEN);
 		atomic_set(&engine->load, 0);
-		INIT_LIST_HEAD(&engine->complete_queue);
+		engine->chain_sw_reqs = 0;
+		engine->done_head = 0;
+		engine->done_tail = 0;
+		engine->rearm_deferred = false;
+		engine->tdma_configured = false;
 	}
 
 	cesa_dev = cesa;
@@ -541,8 +692,18 @@ static int mv_cesa_probe(struct platform_device *pdev)
 static void mv_cesa_remove(struct platform_device *pdev)
 {
 	struct mv_cesa_dev *cesa = platform_get_drvdata(pdev);
+	int i;
 
 	mv_cesa_remove_algs(cesa);
+
+	for (i = 0; i < cesa->caps->nengines; i++) {
+		struct mv_cesa_engine *engine = &cesa->engines[i];
+
+		writel(0, engine->regs + CESA_SA_INT_MSK);
+		irq_set_affinity_hint(engine->irq, NULL);
+		devm_free_irq(&pdev->dev, engine->irq, engine);
+		tasklet_kill(&engine->complete_tasklet);
+	}
 
 	cesa_dev = NULL;
 }
