@@ -695,9 +695,13 @@ void arch_sync_dma_for_cpu(phys_addr_t paddr, size_t size,
 	/*
 	 * Non-speculating cores with outer prefetch disabled (e.g. Feroceon)
 	 * cannot pull DMA-owned lines into L1 or L2 while the device owns the
-	 * buffer, so post-DMA outer invalidation is redundant.
+	 * buffer, so post-DMA invalidation is redundant for DMA_FROM_DEVICE
+	 * (which already invalidated L1 and L2 in arch_sync_dma_for_device).
+	 * DMA_BIDIRECTIONAL only cleaned L2 in arch_sync_dma_for_device, so it
+	 * must still invalidate after DMA.
 	 */
-	if (dir != DMA_TO_DEVICE && !outer_cache.non_speculating) {
+	if (dir == DMA_BIDIRECTIONAL ||
+	    (dir == DMA_FROM_DEVICE && !outer_cache.non_speculating)) {
 		outer_inv_range(paddr, paddr + size);
 
 		dma_cache_maint_page(paddr, size, dir, dmac_unmap_area);
