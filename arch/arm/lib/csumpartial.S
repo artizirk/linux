@@ -112,7 +112,8 @@ ENTRY(csum_partial)
 		beq	3f
 
 		stmfd	sp!, {r4 - r5}
-2:		ldmia	buf!, {td0, td1, td2, td3}
+2:		PLD(	pld	[buf, #64]		)
+		ldmia	buf!, {td0, td1, td2, td3}
 		adcs	sum, sum, td0
 		adcs	sum, sum, td1
 		adcs	sum, sum, td2
