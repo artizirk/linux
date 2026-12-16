@@ -33,6 +33,25 @@
 #endif
 .endm
 
+/*
+ * 8-byte-aligned stack load helper: ARMv5TE EABI guarantees 8-byte SP
+ * alignment, so ldrd is safe for 8-byte-aligned stack offsets (0, 8, 16, 24)
+ * and loads 2 words in 1 cycle on Feroceon. Avoid back-to-back strd because
+ * Feroceon stalls on consecutive strd instructions.
+ */
+.macro __ldrd_sp8	a, b, offset
+#if __LINUX_ARM_ARCH__ >= 6 || (__LINUX_ARM_ARCH__ == 5 && defined(CONFIG_AEABI))
+	ldrd		\a, \b, [sp, #\offset]
+#else
+	ldr		\a, [sp, #\offset]
+	ldr		\b, [sp, #\offset + 4]
+#endif
+.endm
+
+#if __LINUX_ARM_ARCH__ < 6
+#define BLAKE2S_EXPLICIT_ROTATE
+#endif
+
 .macro __strd		a, b, dst, offset
 #if __LINUX_ARM_ARCH__ >= 6
 	strd		\a, \b, [\dst, #\offset]
@@ -73,6 +92,56 @@
 	ldr		M_0, [sp, #32 + 4 * \s0]
 	ldr		M_1, [sp, #32 + 4 * \s2]
 
+#ifdef BLAKE2S_EXPLICIT_ROTATE
+	// On ARMv5TE (Feroceon), shifted-register ALU ops take 2 cycles while
+	// explicit ror takes 1 cycle. Use canonical unrotated state + explicit ror.
+	// a += b + m[blake2s_sigma[r][2*i + 0]];
+	add		\a0, \a0, \b0
+	add		\a1, \a1, \b1
+	add		\a0, \a0, M_0
+	add		\a1, \a1, M_1
+
+	// d = ror32(d ^ a, 16);
+	eor		\d0, \d0, \a0
+	eor		\d1, \d1, \a1
+	ror		\d0, \d0, #16
+	ror		\d1, \d1, #16
+
+	// c += d;
+	add		\c0, \c0, \d0
+	add		\c1, \c1, \d1
+
+	// b = ror32(b ^ c, 12);
+	eor		\b0, \b0, \c0
+	eor		\b1, \b1, \c1
+	ror		\b0, \b0, #12
+	ror		\b1, \b1, #12
+
+	ldr		M_0, [sp, #32 + 4 * \s1]
+	ldr		M_1, [sp, #32 + 4 * \s3]
+
+	// a += b + m[blake2s_sigma[r][2*i + 1]];
+	add		\a0, \a0, \b0
+	add		\a1, \a1, \b1
+	add		\a0, \a0, M_0
+	add		\a1, \a1, M_1
+
+	// d = ror32(d ^ a, 8);
+	eor		\d0, \d0, \a0
+	eor		\d1, \d1, \a1
+	ror		\d0, \d0, #8
+	ror		\d1, \d1, #8
+
+	// c += d;
+	add		\c0, \c0, \d0
+	add		\c1, \c1, \d1
+
+	// b = ror32(b ^ c, 7);
+	eor		\b0, \b0, \c0
+	eor		\b1, \b1, \c1
+	ror		\b0, \b0, #7
+	ror		\b1, \b1, #7
+#else
 	// a += b + m[blake2s_sigma[r][2*i + 0]];
 	add		\a0, \a0, \b0, ror #brot
 	add		\a1, \a1, \b1, ror #brot
@@ -111,6 +180,7 @@
 	// b = ror32(b ^ c, 7);
 	eor		\b0, \c0, \b0, ror#12
 	eor		\b1, \c1, \b1, ror#12
+#endif
 .endm
 
 // Execute one round of BLAKE2s by updating the state matrix v[0..15].  v[0..9]
@@ -133,7 +203,7 @@
 
 	// Mix first two columns:
 	// (v[0], v[4], v[8], v[12]) and (v[1], v[5], v[9], v[13]).
-	__ldrd		r10, r11, sp, 16	// load v[12] and v[13]
+	__ldrd_sp8	r10, r11, 16		// load v[12] and v[13]
 	_blake2s_quarterround	r0, r4, r8, r10,  r1, r5, r9, r11, \
 				\s0, \s1, \s2, \s3
 	__strd		r8, r9, sp, 0
@@ -141,15 +211,17 @@
 
 	// Mix second two columns:
 	// (v[2], v[6], v[10], v[14]) and (v[3], v[7], v[11], v[15]).
-	__ldrd		r8, r9, sp, 8		// load v[10] and v[11]
-	__ldrd		r10, r11, sp, 24	// load v[14] and v[15]
+	__ldrd_sp8	r8, r9, 8		// load v[10] and v[11]
+	__ldrd_sp8	r10, r11, 24		// load v[14] and v[15]
 	_blake2s_quarterround	r2, r6, r8, r10,  r3, r7, r9, r11, \
 				\s4, \s5, \s6, \s7
 	str		r10, [sp, #24]		// store v[14]
 	// v[10], v[11], and v[15] are used below, so no need to store them yet.
 
+#ifndef BLAKE2S_EXPLICIT_ROTATE
 	.set brot, 7
 	.set drot, 8
+#endif
 
 	// Mix first two diagonals:
 	// (v[0], v[5], v[10], v[15]) and (v[1], v[6], v[11], v[12]).
@@ -162,7 +234,7 @@
 
 	// Mix second two diagonals:
 	// (v[2], v[7], v[8], v[13]) and (v[3], v[4], v[9], v[14]).
-	__ldrd		r8, r9, sp, 0		// load v[8] and v[9]
+	__ldrd_sp8	r8, r9, 0		// load v[8] and v[9]
 	__ldrd		r10, r11, sp, 20	// load v[13] and v[14]
 	_blake2s_quarterround	r2, r7, r8, r10,  r3, r4, r9, r11, \
 				\s12, \s13, \s14, \s15
@@ -228,8 +300,10 @@ ENTRY(blake2s_compress)
 
 	// Execute the rounds.  Each round is provided the order in which it
 	// needs to use the message words.
+#ifndef BLAKE2S_EXPLICIT_ROTATE
 	.set brot, 0
 	.set drot, 0
+#endif
 	_blake2s_round	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
 	_blake2s_round	14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3
 	_blake2s_round	11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4
@@ -261,6 +335,16 @@ ENTRY(blake2s_compress)
 	stmia		r14!, {r0-r3}		// store new h[0..3]
 	ldm		r14, {r0-r3}		// load old h[4..7]
 	pop		{r8-r11}		// load v[12..15]
+#ifdef BLAKE2S_EXPLICIT_ROTATE
+	eor		r0, r0, r4
+	eor		r1, r1, r5
+	eor		r2, r2, r6
+	eor		r3, r3, r7
+	eor		r0, r0, r8
+	eor		r1, r1, r9
+	eor		r2, r2, r10
+	eor		r3, r3, r11
+#else
 	eor		r0, r0, r4, ror #brot
 	eor		r1, r1, r5, ror #brot
 	eor		r2, r2, r6, ror #brot
@@ -269,6 +353,7 @@ ENTRY(blake2s_compress)
 	eor		r1, r1, r9, ror #drot
 	eor		r2, r2, r10, ror #drot
 	eor		r3, r3, r11, ror #drot
+#endif
 	  add		sp, sp, #64		// skip copy of message block
 	stm		r14, {r0-r3}		// store new h[4..7]
 
