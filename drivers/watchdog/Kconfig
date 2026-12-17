@@ -418,6 +418,17 @@ config RAVE_SP_WATCHDOG
 	help
 	  Support for the watchdog on RAVE SP device.
 
+config P24F_WDT
+	tristate "E.E.P.D. PIC24F watchdog"
+	depends on I2C
+	select WATCHDOG_CORE
+	help
+	  Watchdog driver for the PIC24F companion microcontroller used on
+	  E.E.P.D. NUCAB/NUCA boards.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called p24f_wdt.
+
 config MLX_WDT
 	tristate "Mellanox Watchdog"
 	depends on MELLANOX_PLATFORM || COMPILE_TEST
