@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * E.E.P.D. NUCAB (i.MX6Q) device tree
+ */
+
+/dts-v1/;
+
+#include "imx6q.dtsi"
+#include "imx6qdl-nuca.dtsi"
+
+/ {
+	model = "E.E.P.D. NUCAB rev2";
+	compatible = "eepd,imx6q-nuca", "fsl,imx6q";
+};
