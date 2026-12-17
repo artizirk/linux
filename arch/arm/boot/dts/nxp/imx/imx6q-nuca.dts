@@ -12,3 +12,7 @@
 	model = "E.E.P.D. NUCAB rev2";
 	compatible = "eepd,imx6q-nuca", "fsl,imx6q";
 };
+
+&sata {
+	status = "okay";
+};
