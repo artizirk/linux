@@ -1011,7 +1011,7 @@ static int mvebu_mbus_suspend(void *data)
 	struct mvebu_mbus_state *s = &mbus_state;
 	int win;
 
-	if (!s->mbusbridge_base)
+	if (s->soc->has_mbus_bridge && !s->mbusbridge_base)
 		return -ENODEV;
 
 	for (win = 0; win < s->soc->num_wins; win++) {
@@ -1032,10 +1032,12 @@ static int mvebu_mbus_suspend(void *data)
 		s->wins[win].remap_hi = readl(addr_rmp + WIN_REMAP_HI_OFF);
 	}
 
-	s->mbus_bridge_ctrl = readl(s->mbusbridge_base +
-				    MBUS_BRIDGE_CTRL_OFF);
-	s->mbus_bridge_base = readl(s->mbusbridge_base +
-				    MBUS_BRIDGE_BASE_OFF);
+	if (s->mbusbridge_base) {
+		s->mbus_bridge_ctrl = readl(s->mbusbridge_base +
+					    MBUS_BRIDGE_CTRL_OFF);
+		s->mbus_bridge_base = readl(s->mbusbridge_base +
+					    MBUS_BRIDGE_BASE_OFF);
+	}
 
 	return 0;
 }
@@ -1045,10 +1047,12 @@ static void mvebu_mbus_resume(void *data)
 	struct mvebu_mbus_state *s = &mbus_state;
 	int win;
 
-	writel(s->mbus_bridge_ctrl,
-	       s->mbusbridge_base + MBUS_BRIDGE_CTRL_OFF);
-	writel(s->mbus_bridge_base,
-	       s->mbusbridge_base + MBUS_BRIDGE_BASE_OFF);
+	if (s->mbusbridge_base) {
+		writel(s->mbus_bridge_ctrl,
+		       s->mbusbridge_base + MBUS_BRIDGE_CTRL_OFF);
+		writel(s->mbus_bridge_base,
+		       s->mbusbridge_base + MBUS_BRIDGE_BASE_OFF);
+	}
 
 	for (win = 0; win < s->soc->num_wins; win++) {
 		void __iomem *addr = s->mbuswins_base +

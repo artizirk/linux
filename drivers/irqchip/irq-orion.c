@@ -89,6 +89,12 @@ static int __init orion_irq_init(struct device_node *np,
 		gc->chip_types[0].regs.mask = ORION_IRQ_MASK;
 		gc->chip_types[0].chip.irq_mask = irq_gc_mask_clr_bit;
 		gc->chip_types[0].chip.irq_unmask = irq_gc_mask_set_bit;
+		/*
+		 * Wake-up interrupts only need to remain unmasked; there is no
+		 * separate wake-up configuration in the Orion interrupt
+		 * controller.
+		 */
+		gc->chip_types[0].chip.flags |= IRQCHIP_SKIP_SET_WAKE;
 
 		/* mask all interrupts */
 		writel(0, gc->reg_base + ORION_IRQ_MASK);
@@ -191,6 +197,7 @@ static int __init orion_bridge_irq_init(struct device_node *np,
 	gc->chip_types[0].chip.irq_ack = irq_gc_ack_clr_bit;
 	gc->chip_types[0].chip.irq_mask = irq_gc_mask_clr_bit;
 	gc->chip_types[0].chip.irq_unmask = irq_gc_mask_set_bit;
+	gc->chip_types[0].chip.flags |= IRQCHIP_SKIP_SET_WAKE;
 
 	/* mask and clear all interrupts */
 	writel(0, gc->reg_base + ORION_BRIDGE_IRQ_MASK);
