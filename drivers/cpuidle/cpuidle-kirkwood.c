@@ -42,7 +42,7 @@ static struct cpuidle_driver kirkwood_idle_driver = {
 	.states[1]		= {
 		.enter			= kirkwood_enter_idle,
 		.exit_latency		= 10,
-		.target_residency	= 100000,
+		.target_residency	= 1000,
 		.name			= "DDR SR",
 		.desc			= "WFI and DDR Self Refresh",
 	},
