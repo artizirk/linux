@@ -83,6 +83,7 @@ struct mv_xor_device {
 
 	u32                  win_start[WINDOW_COUNT];
 	u32                  win_end[WINDOW_COUNT];
+	unsigned int         num_dram_wins;
 };
 
 /**
