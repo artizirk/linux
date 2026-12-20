@@ -3364,7 +3364,7 @@ static int mv643xx_eth_probe(struct platform_device *pdev)
 
 	wrlp(mp, SDMA_CONFIG, PORT_SDMA_CONFIG_DEFAULT_VALUE);
 
-	set_rx_coal(mp, 250);
+	set_rx_coal(mp, 1024);
 	set_tx_coal(mp, 0);
 
 	err = register_netdev(dev);
