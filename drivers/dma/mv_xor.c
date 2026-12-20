@@ -514,6 +514,21 @@ static int mv_xor_add_io_win(struct mv_xor_chan *mv_chan, u32 addr)
 	if (xordev->xor_type == XOR_ARMADA_37XX)
 		return 0;
 
+	/*
+	 * Static SDRAM windows are programmed once at probe/resume and never
+	 * evicted; skip the global spinlock and MBus lookup for RAM buffers.
+	 */
+	{
+		unsigned int num_dram = READ_ONCE(xordev->num_dram_wins);
+
+		smp_rmb();
+		for (i = 0; i < num_dram; i++) {
+			if (addr >= xordev->win_start[i] &&
+			    addr <= xordev->win_end[i])
+				return 0;
+		}
+	}
+
 	spin_lock_irqsave(&mv_xor_win_lock, flags);
 
 	/*
@@ -1311,36 +1326,51 @@ mv_xor_conf_mbus_windows(struct mv_xor_device *xordev,
 			 const struct mbus_dram_target_info *dram)
 {
 	void __iomem *base = xordev->xor_high_base;
+	unsigned long flags;
 	u32 win_enable = 0;
+	unsigned int n = 0;
 	int i;
 
-	for (i = 0; i < 8; i++) {
+	spin_lock_irqsave(&mv_xor_win_lock, flags);
+	WRITE_ONCE(xordev->num_dram_wins, 0);
+	smp_wmb();
+
+	for (i = 0; i < WINDOW_COUNT; i++) {
 		writel(0, base + WINDOW_BASE(i));
 		writel(0, base + WINDOW_SIZE(i));
 		if (i < 4)
 			writel(0, base + WINDOW_REMAP_HIGH(i));
+		xordev->win_start[i] = 0;
+		xordev->win_end[i] = 0;
 	}
 
-	for (i = 0; i < dram->num_cs; i++) {
+	for (i = 0; i < dram->num_cs && n < WINDOW_COUNT; i++) {
 		const struct mbus_dram_window *cs = dram->cs + i;
+
+		if (!cs->size)
+			continue;
 
 		writel((cs->base & 0xffff0000) |
 		       (cs->mbus_attr << 8) |
-		       dram->mbus_dram_target_id, base + WINDOW_BASE(i));
-		writel((cs->size - 1) & 0xffff0000, base + WINDOW_SIZE(i));
+		       dram->mbus_dram_target_id, base + WINDOW_BASE(n));
+		writel((cs->size - 1) & 0xffff0000, base + WINDOW_SIZE(n));
 
 		/* Fill the caching variables for later use */
-		xordev->win_start[i] = cs->base;
-		xordev->win_end[i] = cs->base + cs->size - 1;
+		xordev->win_start[n] = cs->base;
+		xordev->win_end[n] = cs->base + cs->size - 1;
 
-		win_enable |= (1 << i);
-		win_enable |= 3 << (16 + (2 * i));
+		win_enable |= (1 << n);
+		win_enable |= 3 << (16 + (2 * n));
+		n++;
 	}
+	smp_wmb();
+	WRITE_ONCE(xordev->num_dram_wins, n);
 
 	writel(win_enable, base + WINDOW_BAR_ENABLE(0));
 	writel(win_enable, base + WINDOW_BAR_ENABLE(1));
 	writel(0, base + WINDOW_OVERRIDE_CTRL(0));
 	writel(0, base + WINDOW_OVERRIDE_CTRL(1));
+	spin_unlock_irqrestore(&mv_xor_win_lock, flags);
 }
 
 static void
