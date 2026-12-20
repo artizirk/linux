@@ -345,6 +345,22 @@ static void mv_xor_tasklet(struct tasklet_struct *t)
 	spin_unlock(&chan->lock);
 }
 
+static void mv_slot_reset_tx(struct mv_xor_desc_slot *slot)
+{
+	slot->async_tx.callback = NULL;
+	slot->async_tx.callback_result = NULL;
+	slot->async_tx.callback_param = NULL;
+	slot->async_tx.unmap = NULL;
+	slot->async_tx.desc_free = NULL;
+	slot->async_tx.desc_metadata_mode = DESC_METADATA_NONE;
+	slot->async_tx.metadata_ops = NULL;
+#ifdef CONFIG_ASYNC_TX_ENABLE_CHANNEL_SWITCH
+	slot->async_tx.next = NULL;
+	slot->async_tx.parent = NULL;
+	spin_lock_init(&slot->async_tx.lock);
+#endif
+}
+
 static struct mv_xor_desc_slot *
 mv_chan_alloc_slot(struct mv_xor_chan *mv_chan)
 {
@@ -361,6 +377,7 @@ mv_chan_alloc_slot(struct mv_xor_chan *mv_chan)
 
 		spin_unlock_bh(&mv_chan->lock);
 
+		mv_slot_reset_tx(iter);
 		/* pre-ack descriptor */
 		async_tx_ack(&iter->async_tx);
 		iter->async_tx.cookie = -EBUSY;
@@ -480,10 +497,13 @@ static int mv_xor_alloc_chan_resources(struct dma_chan *chan)
  * the MMIO mapped registers don't have to be accessed for this check
  * to speed up this process.
  */
+static DEFINE_SPINLOCK(mv_xor_win_lock);
+
 static int mv_xor_add_io_win(struct mv_xor_chan *mv_chan, u32 addr)
 {
 	struct mv_xor_device *xordev = mv_chan->xordev;
 	void __iomem *base = mv_chan->mmr_high_base;
+	unsigned long flags;
 	u32 win_enable;
 	u32 size;
 	u8 target, attr;
@@ -494,6 +514,8 @@ static int mv_xor_add_io_win(struct mv_xor_chan *mv_chan, u32 addr)
 	if (xordev->xor_type == XOR_ARMADA_37XX)
 		return 0;
 
+	spin_lock_irqsave(&mv_xor_win_lock, flags);
+
 	/*
 	 * Loop over the cached windows to check, if the requested area
 	 * is already mapped. If this the case, nothing needs to be done
@@ -503,7 +525,8 @@ static int mv_xor_add_io_win(struct mv_xor_chan *mv_chan, u32 addr)
 		if (addr >= xordev->win_start[i] &&
 		    addr <= xordev->win_end[i]) {
 			/* Window is already mapped */
-			return 0;
+			ret = 0;
+			goto out;
 		}
 	}
 
@@ -513,8 +536,10 @@ static int mv_xor_add_io_win(struct mv_xor_chan *mv_chan, u32 addr)
 
 	/* If no IO window is found that addr has to be located in SDRAM */
 	ret = mvebu_mbus_get_io_win_info(addr, &size, &target, &attr);
-	if (ret < 0)
-		return 0;
+	if (ret < 0) {
+		ret = 0;
+		goto out;
+	}
 
 	/*
 	 * Mask the base addr 'addr' according to 'size' read back from the
@@ -532,14 +557,16 @@ static int mv_xor_add_io_win(struct mv_xor_chan *mv_chan, u32 addr)
 
 	/* Set 'i' to the first free window to write the new values to */
 	i = ffs(~win_enable) - 1;
-	if (i >= WINDOW_COUNT)
-		return -ENOMEM;
+	if (i >= WINDOW_COUNT) {
+		ret = -ENOMEM;
+		goto out;
+	}
 
 	writel((addr & 0xffff0000) | (attr << 8) | target,
 	       base + WINDOW_BASE(i));
 	writel(size & 0xffff0000, base + WINDOW_SIZE(i));
 
-	/* Fill the caching variables for later use */
+	/* Fill in the caching variables for later use */
 	xordev->win_start[i] = addr;
 	xordev->win_end[i] = addr + size;
 
@@ -547,8 +574,10 @@ static int mv_xor_add_io_win(struct mv_xor_chan *mv_chan, u32 addr)
 	win_enable |= 3 << (16 + (2 * i));
 	writel(win_enable, base + WINDOW_BAR_ENABLE(0));
 	writel(win_enable, base + WINDOW_BAR_ENABLE(1));
-
-	return 0;
+	ret = 0;
+out:
+	spin_unlock_irqrestore(&mv_xor_win_lock, flags);
+	return ret;
 }
 
 static struct dma_async_tx_descriptor *
@@ -610,6 +639,102 @@ mv_xor_prep_dma_memcpy(struct dma_chan *chan, dma_addr_t dest, dma_addr_t src,
 	 */
 	return mv_xor_prep_dma_xor(chan, dest, &src, 1, len, flags);
 }
+
+/*
+ * Build and activate a complete memcpy descriptor chain in one locked pass.
+ * This avoids per-descriptor dmaengine prep/submit spinlocks and avoids
+ * mv_xor_tx_submit() starting the hardware before the chain is complete.
+ * On failure before activation, all allocated slots are returned to the free
+ * list.
+ */
+int mv_xor_memcpy_batch(struct dma_chan *chan,
+			const struct mv_xor_memcpy_op *ops, unsigned int n,
+			dma_async_tx_callback callback, void *callback_param,
+			dma_cookie_t *cookie_out)
+{
+	struct mv_xor_chan *mv_chan;
+	struct mv_xor_desc_slot *first = NULL, *prev = NULL, *slot, *tmp;
+	dma_cookie_t cookie = 0;
+	unsigned int i;
+	int ret = 0;
+
+	if (!chan || !chan->device || !ops || !n || n > 2048)
+		return -EINVAL;
+	mv_chan = to_mv_xor_chan(chan);
+
+	for (i = 0; i < n; i++) {
+		if (ops[i].len < MV_XOR_MIN_BYTE_COUNT ||
+		    ops[i].len > MV_XOR_MAX_BYTE_COUNT)
+			return -EINVAL;
+		ret = mv_xor_add_io_win(mv_chan, ops[i].dst);
+		if (ret)
+			return ret;
+		ret = mv_xor_add_io_win(mv_chan, ops[i].src);
+		if (ret)
+			return ret;
+	}
+
+	spin_lock_bh(&mv_chan->lock);
+	mv_chan_slot_cleanup(mv_chan);
+	if (!list_empty(&mv_chan->chain) || mv_chan_is_busy(mv_chan)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	/* Reserve all slots before assigning cookies so a pool shortage
+	 * can be rolled back without advancing the channel cookie.
+	 */
+	for (i = 0; i < n; i++) {
+		if (list_empty(&mv_chan->free_slots)) {
+			ret = -ENOMEM;
+			goto rollback;
+		}
+		slot = list_first_entry(&mv_chan->free_slots,
+					struct mv_xor_desc_slot, node);
+		list_move_tail(&slot->node, &mv_chan->chain);
+	}
+
+	i = 0;
+	list_for_each_entry(slot, &mv_chan->chain, node) {
+		unsigned long flags = DMA_CTRL_ACK;
+
+		if (i == n - 1)
+			flags |= DMA_PREP_INTERRUPT;
+		mv_slot_reset_tx(slot);
+		slot->type = DMA_XOR;
+		slot->async_tx.flags = flags;
+		slot->async_tx.cookie = 0;
+		mv_desc_init(slot, ops[i].dst, ops[i].len, flags);
+		if (mv_chan->op_in_desc == XOR_MODE_IN_DESC)
+			mv_desc_set_mode(slot);
+		mv_desc_set_src_addr(slot, 0, ops[i].src);
+		cookie = dma_cookie_assign(&slot->async_tx);
+
+		if (prev)
+			mv_desc_set_next_desc(prev, slot->async_tx.phys);
+		else
+			first = slot;
+		prev = slot;
+		i++;
+	}
+
+	prev->async_tx.callback = callback;
+	prev->async_tx.callback_param = callback_param;
+	if (cookie_out)
+		*cookie_out = cookie;
+	mv_chan->pending = 0;
+	mv_chan_start_new_chain(mv_chan, first);
+	spin_unlock_bh(&mv_chan->lock);
+	return 0;
+
+rollback:
+	list_for_each_entry_safe(slot, tmp, &mv_chan->chain, node)
+		list_move_tail(&slot->node, &mv_chan->free_slots);
+unlock:
+	spin_unlock_bh(&mv_chan->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mv_xor_memcpy_batch);
 
 static struct dma_async_tx_descriptor *
 mv_xor_prep_dma_interrupt(struct dma_chan *chan, unsigned long flags)
