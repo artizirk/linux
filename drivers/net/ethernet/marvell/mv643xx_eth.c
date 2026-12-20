@@ -172,7 +172,7 @@ static char mv643xx_eth_driver_version[] = "1.4";
 /*
  * Misc definitions.
  */
-#define DEFAULT_RX_QUEUE_SIZE	128
+#define DEFAULT_RX_QUEUE_SIZE	1024
 #define DEFAULT_TX_QUEUE_SIZE	512
 
 /* Max number of allowed TCP segments for software TSO */
@@ -1987,9 +1987,13 @@ static int mv643xx_eth_set_mac_address(struct net_device *dev, void *addr)
 /* rx/tx queue initialisation ***********************************************/
 static int rxq_init(struct mv643xx_eth_private *mp, int index)
 {
+	unsigned int frags_per_page = max_t(unsigned int, 1,
+		(PAGE_SIZE << mp->rx_page_order) / mp->rx_frag_size);
+	unsigned int pool_pages = max_t(unsigned int, 64,
+		DIV_ROUND_UP(mp->rx_ring_size, frags_per_page) * 2);
 	struct page_pool_params pp_params = {
 		.order = mp->rx_page_order,
-		.pool_size = mp->rx_ring_size,
+		.pool_size = pool_pages,
 		.nid = NUMA_NO_NODE,
 		.dev = mp->dev->dev.parent,
 		.napi = &mp->napi,
@@ -2690,12 +2694,16 @@ static void tx_timeout_task(struct work_struct *ugly)
 	struct mv643xx_eth_private *mp;
 
 	mp = container_of(ugly, struct mv643xx_eth_private, tx_timeout_task);
+	rtnl_lock();
 	if (netif_running(mp->dev)) {
 		netif_tx_stop_all_queues(mp->dev);
-		port_reset(mp);
-		port_start(mp);
-		netif_tx_wake_all_queues(mp->dev);
+		mv643xx_eth_stop(mp->dev);
+		if (mv643xx_eth_open(mp->dev))
+			netdev_err(mp->dev, "failed to reopen after tx timeout\n");
+		else
+			netif_tx_wake_all_queues(mp->dev);
 	}
+	rtnl_unlock();
 }
 
 static void mv643xx_eth_tx_timeout(struct net_device *dev, unsigned int txqueue)
@@ -3385,9 +3393,9 @@ static void mv643xx_eth_remove(struct platform_device *pdev)
 	struct net_device *dev = mp->dev;
 
 	unregister_netdev(mp->dev);
+	cancel_work_sync(&mp->tx_timeout_task);
 	if (dev->phydev)
 		phy_disconnect(dev->phydev);
-	cancel_work_sync(&mp->tx_timeout_task);
 
 	if (!IS_ERR(mp->clk))
 		clk_disable_unprepare(mp->clk);
