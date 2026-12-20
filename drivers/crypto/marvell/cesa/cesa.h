@@ -308,6 +308,7 @@ struct mv_cesa_op_ctx {
 
 #define CESA_SA_SKCIPHER_OP_SIZE	(offsetof(struct mv_cesa_op_ctx, ctx.skcipher) + \
 					 sizeof(struct mv_cesa_skcipher_op_ctx))
+#define CESA_SA_MAC_OP_SIZE		CESA_SA_MAC_DIG_SRAM_OFFSET
 
 /* TDMA descriptor flags */
 #define CESA_TDMA_DST_IN_SRAM			BIT(31)
@@ -1056,6 +1057,7 @@ extern struct skcipher_alg mv_cesa_ecb_aes_alg;
 extern struct skcipher_alg mv_cesa_cbc_aes_alg;
 
 extern struct aead_alg mv_cesa_authenc_hmac_sha1_cbc_aes_alg;
+extern struct aead_alg mv_cesa_authenc_hmac_sha1_null_alg;
 
 void mv_cesa_engine_enqueue_done_locked(struct mv_cesa_engine *engine,
 				      struct crypto_async_request *req,

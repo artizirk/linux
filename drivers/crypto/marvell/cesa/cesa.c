@@ -311,6 +311,7 @@ static struct ahash_alg *armada_370_ahash_algs[] = {
 
 static struct aead_alg *kirkwood_aead_algs[] = {
 	&mv_cesa_authenc_hmac_sha1_cbc_aes_alg,
+	&mv_cesa_authenc_hmac_sha1_null_alg,
 };
 
 static const struct mv_cesa_caps orion_caps = {
