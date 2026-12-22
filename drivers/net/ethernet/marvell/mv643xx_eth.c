@@ -2694,12 +2694,16 @@ static void tx_timeout_task(struct work_struct *ugly)
 	struct mv643xx_eth_private *mp;
 
 	mp = container_of(ugly, struct mv643xx_eth_private, tx_timeout_task);
+	rtnl_lock();
 	if (netif_running(mp->dev)) {
 		netif_tx_stop_all_queues(mp->dev);
-		port_reset(mp);
-		port_start(mp);
-		netif_tx_wake_all_queues(mp->dev);
+		mv643xx_eth_stop(mp->dev);
+		if (mv643xx_eth_open(mp->dev))
+			netdev_err(mp->dev, "failed to reopen after tx timeout\n");
+		else
+			netif_tx_wake_all_queues(mp->dev);
 	}
+	rtnl_unlock();
 }
 
 static void mv643xx_eth_tx_timeout(struct net_device *dev, unsigned int txqueue)
@@ -3389,9 +3393,9 @@ static void mv643xx_eth_remove(struct platform_device *pdev)
 	struct net_device *dev = mp->dev;
 
 	unregister_netdev(mp->dev);
+	cancel_work_sync(&mp->tx_timeout_task);
 	if (dev->phydev)
 		phy_disconnect(dev->phydev);
-	cancel_work_sync(&mp->tx_timeout_task);
 
 	if (!IS_ERR(mp->clk))
 		clk_disable_unprepare(mp->clk);
