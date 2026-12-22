@@ -213,11 +213,7 @@
 };
 
 &eth0 {
-	status = "okay";
-	ethernet0-port@0 {
-		speed = <1000>;
-		duplex = <1>;
-	};
+	status = "disabled";
 };
 
 &eth1 {
