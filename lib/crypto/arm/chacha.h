@@ -27,6 +27,14 @@ asmlinkage void hchacha_block_neon(const struct chacha_state *state,
 asmlinkage void chacha_doarm(u8 *dst, const u8 *src, size_t bytes,
 			     const struct chacha_state *state, int nrounds);
 
+static inline void chacha20_keystream32_arch(struct chacha_state *state,
+					     u8 out[32])
+{
+	chacha_doarm(out, NULL, 32, state, 20);
+	state->x[12]++;
+}
+#define chacha20_keystream32_arch chacha20_keystream32_arch
+
 static __ro_after_init DEFINE_STATIC_KEY_FALSE(use_neon);
 
 static inline bool neon_usable(void)

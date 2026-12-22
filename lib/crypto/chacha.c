@@ -45,6 +45,20 @@ void chacha_crypt(struct chacha_state *state, u8 *dst, const u8 *src,
 }
 EXPORT_SYMBOL_GPL(chacha_crypt);
 
+void chacha20_keystream32(struct chacha_state *state, u8 out[at_least 32])
+{
+#ifdef chacha20_keystream32_arch
+	chacha20_keystream32_arch(state, out);
+#else
+	u8 block[CHACHA_BLOCK_SIZE];
+
+	chacha20_block(state, block);
+	memcpy(out, block, 32);
+	memzero_explicit(block, sizeof(block));
+#endif
+}
+EXPORT_SYMBOL_GPL(chacha20_keystream32);
+
 void hchacha_block(const struct chacha_state *state,
 		   u32 out[HCHACHA_OUT_WORDS], int nrounds)
 {
