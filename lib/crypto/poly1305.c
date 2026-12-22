@@ -82,6 +82,34 @@ void poly1305_final(struct poly1305_desc_ctx *desc, u8 *dst)
 }
 EXPORT_SYMBOL(poly1305_final);
 
+void poly1305_final_aead(struct poly1305_desc_ctx *desc, u64 ad_len,
+			 u64 data_len, u8 *dst)
+{
+	union {
+		u8 bytes[POLY1305_BLOCK_SIZE * 2];
+		__le64 lens[4];
+	} tail __aligned(8);
+
+	if (desc->buflen) {
+		tail.lens[0] = 0;
+		tail.lens[1] = 0;
+		memcpy(tail.bytes, desc->buf, desc->buflen);
+		tail.lens[2] = cpu_to_le64(ad_len);
+		tail.lens[3] = cpu_to_le64(data_len);
+		poly1305_blocks(&desc->state, tail.bytes,
+				POLY1305_BLOCK_SIZE * 2, 1);
+	} else {
+		tail.lens[0] = cpu_to_le64(ad_len);
+		tail.lens[1] = cpu_to_le64(data_len);
+		poly1305_blocks(&desc->state, tail.bytes,
+				POLY1305_BLOCK_SIZE, 1);
+	}
+
+	poly1305_emit(&desc->state.h, dst, desc->s);
+	memzero_explicit(desc, sizeof(*desc));
+}
+EXPORT_SYMBOL(poly1305_final_aead);
+
 #ifdef poly1305_mod_init_arch
 static int __init poly1305_mod_init(void)
 {

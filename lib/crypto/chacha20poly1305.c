@@ -51,39 +51,44 @@ static void xchacha_init(struct chacha_state *chacha_state,
 	memzero_explicit(iv, sizeof(iv));
 }
 
+static inline void chacha_init_aead(struct chacha_state *state,
+				    const u8 key[at_least CHACHA20POLY1305_KEY_SIZE],
+				    const u64 nonce)
+{
+	chacha_init_consts(state);
+	chacha_load_key(&state->x[4], key);
+	state->x[12] = 0;
+	state->x[13] = 0;
+	state->x[14] = (u32)nonce;
+	state->x[15] = (u32)(nonce >> 32);
+}
+
 static void
 __chacha20poly1305_encrypt(u8 *dst, const u8 *src, const size_t src_len,
 			   const u8 *ad, const size_t ad_len,
 			   struct chacha_state *chacha_state)
 {
-	const u8 *pad0 = page_address(ZERO_PAGE(0));
 	struct poly1305_desc_ctx poly1305_state;
-	union {
-		u8 block0[POLY1305_KEY_SIZE];
-		__le64 lens[2];
-	} b;
+	u8 block0[POLY1305_KEY_SIZE] __aligned(8);
 
-	chacha20_crypt(chacha_state, b.block0, pad0, sizeof(b.block0));
-	poly1305_init(&poly1305_state, b.block0);
+	chacha20_keystream32(chacha_state, block0);
+	poly1305_init(&poly1305_state, block0);
 
-	poly1305_update(&poly1305_state, ad, ad_len);
-	if (ad_len & 0xf)
-		poly1305_update(&poly1305_state, pad0, 0x10 - (ad_len & 0xf));
+	if (unlikely(ad_len)) {
+		poly1305_update(&poly1305_state, ad, ad_len);
+		if (ad_len & 0xf)
+			poly1305_update(&poly1305_state,
+					page_address(ZERO_PAGE(0)),
+					0x10 - (ad_len & 0xf));
+	}
 
 	chacha20_crypt(chacha_state, dst, src, src_len);
 
 	poly1305_update(&poly1305_state, dst, src_len);
-	if (src_len & 0xf)
-		poly1305_update(&poly1305_state, pad0, 0x10 - (src_len & 0xf));
-
-	b.lens[0] = cpu_to_le64(ad_len);
-	b.lens[1] = cpu_to_le64(src_len);
-	poly1305_update(&poly1305_state, (u8 *)b.lens, sizeof(b.lens));
-
-	poly1305_final(&poly1305_state, dst + src_len);
+	poly1305_final_aead(&poly1305_state, ad_len, src_len, dst + src_len);
 
 	chacha_zeroize_state(chacha_state);
-	memzero_explicit(&b, sizeof(b));
+	memzero_explicit(block0, sizeof(block0));
 }
 
 void chacha20poly1305_encrypt(u8 *dst, const u8 *src, const size_t src_len,
@@ -92,20 +97,10 @@ void chacha20poly1305_encrypt(u8 *dst, const u8 *src, const size_t src_len,
 			      const u8 key[at_least CHACHA20POLY1305_KEY_SIZE])
 {
 	struct chacha_state chacha_state;
-	u32 k[CHACHA_KEY_WORDS];
-	__le64 iv[2];
 
-	chacha_load_key(k, key);
-
-	iv[0] = 0;
-	iv[1] = cpu_to_le64(nonce);
-
-	chacha_init(&chacha_state, k, (u8 *)iv);
+	chacha_init_aead(&chacha_state, key, nonce);
 	__chacha20poly1305_encrypt(dst, src, src_len, ad, ad_len,
 				   &chacha_state);
-
-	memzero_explicit(iv, sizeof(iv));
-	memzero_explicit(k, sizeof(k));
 }
 EXPORT_SYMBOL(chacha20poly1305_encrypt);
 
@@ -127,33 +122,28 @@ __chacha20poly1305_decrypt(u8 *dst, const u8 *src, const size_t src_len,
 			   const u8 *ad, const size_t ad_len,
 			   struct chacha_state *chacha_state)
 {
-	const u8 *pad0 = page_address(ZERO_PAGE(0));
 	struct poly1305_desc_ctx poly1305_state;
 	size_t dst_len;
 	int ret;
 	union {
 		u8 block0[POLY1305_KEY_SIZE];
 		u8 mac[POLY1305_DIGEST_SIZE];
-		__le64 lens[2];
-	} b;
+	} b __aligned(8);
 
-	chacha20_crypt(chacha_state, b.block0, pad0, sizeof(b.block0));
+	chacha20_keystream32(chacha_state, b.block0);
 	poly1305_init(&poly1305_state, b.block0);
 
-	poly1305_update(&poly1305_state, ad, ad_len);
-	if (ad_len & 0xf)
-		poly1305_update(&poly1305_state, pad0, 0x10 - (ad_len & 0xf));
+	if (unlikely(ad_len)) {
+		poly1305_update(&poly1305_state, ad, ad_len);
+		if (ad_len & 0xf)
+			poly1305_update(&poly1305_state,
+					page_address(ZERO_PAGE(0)),
+					0x10 - (ad_len & 0xf));
+	}
 
 	dst_len = src_len - POLY1305_DIGEST_SIZE;
 	poly1305_update(&poly1305_state, src, dst_len);
-	if (dst_len & 0xf)
-		poly1305_update(&poly1305_state, pad0, 0x10 - (dst_len & 0xf));
-
-	b.lens[0] = cpu_to_le64(ad_len);
-	b.lens[1] = cpu_to_le64(dst_len);
-	poly1305_update(&poly1305_state, (u8 *)b.lens, sizeof(b.lens));
-
-	poly1305_final(&poly1305_state, b.mac);
+	poly1305_final_aead(&poly1305_state, ad_len, dst_len, b.mac);
 
 	ret = crypto_memneq(b.mac, src + dst_len, POLY1305_DIGEST_SIZE);
 	if (likely(!ret))
@@ -171,25 +161,13 @@ bool chacha20poly1305_decrypt(u8 *dst, const u8 *src, const size_t src_len,
 			      const u8 key[at_least CHACHA20POLY1305_KEY_SIZE])
 {
 	struct chacha_state chacha_state;
-	u32 k[CHACHA_KEY_WORDS];
-	__le64 iv[2];
-	bool ret;
 
 	if (unlikely(src_len < POLY1305_DIGEST_SIZE))
 		return false;
 
-	chacha_load_key(k, key);
-
-	iv[0] = 0;
-	iv[1] = cpu_to_le64(nonce);
-
-	chacha_init(&chacha_state, k, (u8 *)iv);
-	ret = __chacha20poly1305_decrypt(dst, src, src_len, ad, ad_len,
-					 &chacha_state);
-
-	memzero_explicit(iv, sizeof(iv));
-	memzero_explicit(k, sizeof(k));
-	return ret;
+	chacha_init_aead(&chacha_state, key, nonce);
+	return __chacha20poly1305_decrypt(dst, src, src_len, ad, ad_len,
+					  &chacha_state);
 }
 EXPORT_SYMBOL(chacha20poly1305_decrypt);
 
@@ -217,7 +195,6 @@ bool chacha20poly1305_crypt_sg_inplace(struct scatterlist *src,
 				       const u8 key[at_least CHACHA20POLY1305_KEY_SIZE],
 				       int encrypt)
 {
-	const u8 *pad0 = page_address(ZERO_PAGE(0));
 	struct poly1305_desc_ctx poly1305_state;
 	struct chacha_state chacha_state;
 	struct sg_mapping_iter miter;
@@ -226,34 +203,26 @@ bool chacha20poly1305_crypt_sg_inplace(struct scatterlist *src,
 	bool ret = true;
 	int sl;
 	union {
-		struct {
-			u32 k[CHACHA_KEY_WORDS];
-			__le64 iv[2];
-		};
 		u8 block0[POLY1305_KEY_SIZE];
 		u8 chacha_stream[CHACHA_BLOCK_SIZE];
 		struct {
 			u8 mac[2][POLY1305_DIGEST_SIZE];
 		};
-		__le64 lens[2];
 	} b __aligned(16);
 
 	if (WARN_ON(src_len > INT_MAX))
 		return false;
 
-	chacha_load_key(b.k, key);
-
-	b.iv[0] = 0;
-	b.iv[1] = cpu_to_le64(nonce);
-
-	chacha_init(&chacha_state, b.k, (u8 *)b.iv);
-	chacha20_crypt(&chacha_state, b.block0, pad0, sizeof(b.block0));
+	chacha_init_aead(&chacha_state, key, nonce);
+	chacha20_keystream32(&chacha_state, b.block0);
 	poly1305_init(&poly1305_state, b.block0);
 
 	if (unlikely(ad_len)) {
 		poly1305_update(&poly1305_state, ad, ad_len);
 		if (ad_len & 0xf)
-			poly1305_update(&poly1305_state, pad0, 0x10 - (ad_len & 0xf));
+			poly1305_update(&poly1305_state,
+					page_address(ZERO_PAGE(0)),
+					0x10 - (ad_len & 0xf));
 	}
 
 	flags = SG_MITER_TO_SG | SG_MITER_ATOMIC;
@@ -288,7 +257,8 @@ bool chacha20poly1305_crypt_sg_inplace(struct scatterlist *src,
 		}
 
 		if (unlikely(length > 0)) {
-			chacha20_crypt(&chacha_state, b.chacha_stream, pad0,
+			chacha20_crypt(&chacha_state, b.chacha_stream,
+				       page_address(ZERO_PAGE(0)),
 				       CHACHA_BLOCK_SIZE);
 			crypto_xor(addr, b.chacha_stream, length);
 			partial = length;
@@ -299,20 +269,14 @@ bool chacha20poly1305_crypt_sg_inplace(struct scatterlist *src,
 					min_t(size_t, sl, miter.length));
 	}
 
-	if (src_len & 0xf)
-		poly1305_update(&poly1305_state, pad0, 0x10 - (src_len & 0xf));
-
-	b.lens[0] = cpu_to_le64(ad_len);
-	b.lens[1] = cpu_to_le64(src_len);
-	poly1305_update(&poly1305_state, (u8 *)b.lens, sizeof(b.lens));
-
 	if (likely(sl <= -POLY1305_DIGEST_SIZE)) {
 		if (encrypt) {
-			poly1305_final(&poly1305_state,
-				       miter.addr + miter.length + sl);
+			poly1305_final_aead(&poly1305_state, ad_len, src_len,
+					    miter.addr + miter.length + sl);
 			ret = true;
 		} else {
-			poly1305_final(&poly1305_state, b.mac[0]);
+			poly1305_final_aead(&poly1305_state, ad_len, src_len,
+					    b.mac[0]);
 			ret = !crypto_memneq(b.mac[0],
 					     miter.addr + miter.length + sl,
 					     POLY1305_DIGEST_SIZE);
@@ -322,7 +286,7 @@ bool chacha20poly1305_crypt_sg_inplace(struct scatterlist *src,
 	sg_miter_stop(&miter);
 
 	if (unlikely(sl > -POLY1305_DIGEST_SIZE)) {
-		poly1305_final(&poly1305_state, b.mac[1]);
+		poly1305_final_aead(&poly1305_state, ad_len, src_len, b.mac[1]);
 		sg_copy_buffer(src, sg_nents(src), b.mac[encrypt],
 			       sizeof(b.mac[1]), src_len, !encrypt);
 		ret = encrypt ||

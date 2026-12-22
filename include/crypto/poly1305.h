@@ -63,5 +63,7 @@ void poly1305_init(struct poly1305_desc_ctx *desc,
 void poly1305_update(struct poly1305_desc_ctx *desc, const u8 *src,
 		     size_t nbytes);
 void poly1305_final(struct poly1305_desc_ctx *desc, u8 *digest);
+void poly1305_final_aead(struct poly1305_desc_ctx *desc, u64 ad_len,
+			 u64 data_len, u8 *digest);
 
 #endif
