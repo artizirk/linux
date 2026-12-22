@@ -172,7 +172,7 @@ static char mv643xx_eth_driver_version[] = "1.4";
 /*
  * Misc definitions.
  */
-#define DEFAULT_RX_QUEUE_SIZE	128
+#define DEFAULT_RX_QUEUE_SIZE	1024
 #define DEFAULT_TX_QUEUE_SIZE	512
 
 /* Max number of allowed TCP segments for software TSO */
@@ -1987,9 +1987,13 @@ static int mv643xx_eth_set_mac_address(struct net_device *dev, void *addr)
 /* rx/tx queue initialisation ***********************************************/
 static int rxq_init(struct mv643xx_eth_private *mp, int index)
 {
+	unsigned int frags_per_page = max_t(unsigned int, 1,
+		(PAGE_SIZE << mp->rx_page_order) / mp->rx_frag_size);
+	unsigned int pool_pages = max_t(unsigned int, 64,
+		DIV_ROUND_UP(mp->rx_ring_size, frags_per_page) * 2);
 	struct page_pool_params pp_params = {
 		.order = mp->rx_page_order,
-		.pool_size = mp->rx_ring_size,
+		.pool_size = pool_pages,
 		.nid = NUMA_NO_NODE,
 		.dev = mp->dev->dev.parent,
 		.napi = &mp->napi,
