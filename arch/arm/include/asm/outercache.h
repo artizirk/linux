@@ -27,6 +27,9 @@ struct outer_cache_fns {
 	/* This is an ARM L2C thing */
 	void (*write_sec)(unsigned long, unsigned);
 	void (*configure)(const struct l2x0_regs *);
+
+	/* Non-speculating CPU + outer cache (e.g. Feroceon with L2 prefetch off) */
+	bool non_speculating;
 };
 
 extern struct outer_cache_fns outer_cache;
