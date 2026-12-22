@@ -89,6 +89,21 @@ poly1305_init:
 	ldr	r12,.LOPENSSL_armcap
 # endif
 #endif
+#if	__ARM_ARCH__<7 && !defined(__ARMEB__) && defined(__KERNEL__)
+	tst	$inp,#3
+	bne	.Linit_unaligned
+	ldmia	$inp,{r4-r7}
+	mov	r10,#0x0fffffff
+	and	r3,r10,#-4		@ 0x0ffffffc
+	and	r4,r4,r10
+	and	r5,r5,r3
+	and	r6,r6,r3
+	and	r7,r7,r3
+	stmia	$ctx,{r4-r7}
+	mov	r0,#0
+	b	.Lno_key
+.Linit_unaligned:
+#endif
 	ldrb	r4,[$inp,#0]
 	mov	r10,#0x0fffffff
 	ldrb	r5,[$inp,#1]
@@ -187,7 +202,11 @@ poly1305_blocks:
 	beq	.Lno_data
 
 	add	$len,$len,$inp		@ end pointer
+#if __ARM_ARCH__<7 && !defined(__ARMEB__)
+	sub	sp,sp,#48
+#else
 	sub	sp,sp,#32
+#endif
 
 #if __ARM_ARCH__<7
 	ldmia	$ctx,{$h0-$r3}		@ load context
@@ -223,10 +242,105 @@ poly1305_blocks:
 #endif
 
 	mov	lr,$inp
-	cmp	$padbit,#0
 	str	$r1,[sp,#20]
 	str	$r2,[sp,#24]
 	str	$r3,[sp,#28]
+#if __ARM_ARCH__<7 && !defined(__ARMEB__)
+	tst	lr,#3
+	bne	.Loop_unaligned
+	cmp	$padbit,#0
+	beq	.Loop_unaligned
+
+	/* Precompute s1..s3 = r1..r3 + (r1..r3 >> 2) once per call.
+	 * Keep a single compact loop body (~240 B) to stay friendly to
+	 * 16 KiB L1I caches (e.g. Feroceon 88SV131).
+	 */
+	add	$s1,$r1,$r1,lsr#2
+	add	$s2,$r2,$r2,lsr#2
+	add	$s3,$r3,$r3,lsr#2
+	str	$s1,[sp,#32]
+	str	$s2,[sp,#36]
+	str	$s3,[sp,#40]
+
+.align	5
+.Loop_aligned:
+# if __ARM_ARCH__>=5
+	pld	[lr,#64]
+# endif
+	ldmia	lr!,{r0-r3}		@ load 4 aligned words
+	add	$h4,$h4,#1		@ 1<<128
+	adds	$h0,$h0,r0		@ accumulate input
+	str	lr,[sp,#8]		@ offload input pointer
+	adcs	$h1,$h1,r1
+	ldr	$s3,[sp,#40]		@ load precomputed s3
+	adcs	$h2,$h2,r2
+	adcs	$h3,$h3,r3
+	adc	$h4,$h4,#0
+
+	/* Interleave loads/muls into 2-way umlal 3-cycle accumulate bubbles */
+	umull	r0,r1,$h0,$r0		@ d0 = h0*r0
+	umull	r2,r3,$h1,$r0		@ d1 = h1*r0
+	ldr	$s2,[sp,#36]		@ load s2
+	umlal	r0,r1,$h3,$s1		@ d0 += h3*s1
+	umlal	r2,r3,$h4,$s1		@ d1 += h4*s1
+	mul	lr,$s2,$h4		@ lr = s2*h4 (for d2)
+	umlal	r0,r1,$h1,$s3		@ d0 += h1*s3
+	umlal	r2,r3,$h2,$s3		@ d1 += h2*s3
+	ldr	$r1,[sp,#20]		@ reload r1
+	umlal	r0,r1,$h2,$s2		@ d0 += h2*s2 (d0 final)
+	umlal	r2,r3,$h3,$s2		@ d1 += h3*s2
+	ldr	$r2,[sp,#24]		@ reload r2
+	str	r0,[sp,#0]		@ future h0
+	umlal	r2,r3,$h0,$r1		@ d1 += h0*r1 (d1 final)
+	mul	r0,$s3,$h4		@ r0 = s3*h4 (for d3)
+	mul	$h4,$r0,$h4		@ h4 = r0*h4 (for d4)
+	adds	r2,r2,r1		@ d1 += d0>>32
+	str	r2,[sp,#4]		@ future h1
+	adc	r3,r3,#0		@ d1>>32 + C
+	mov	r2,r0			@ d3_lo = s3*h4
+	adds	r0,lr,r3		@ d2_lo = s2*h4 + d1>>32
+	mov	r1,#0
+	adc	r1,r1,#0		@ d2_hi = C
+	mov	r3,#0			@ d3_hi = 0
+
+	umlal	r0,r1,$h3,$s3		@ d2 += h3*s3
+	umlal	r2,r3,$h3,$r0		@ d3 += h3*r0
+	ldr	$r3,[sp,#28]		@ reload r3
+	umlal	r0,r1,$h2,$r0		@ d2 += h2*r0
+	umlal	r2,r3,$h2,$r1		@ d3 += h2*r1
+	ldr	lr,[sp,#8]		@ reload input pointer
+	umlal	r0,r1,$h1,$r1		@ d2 += h1*r1
+	umlal	r2,r3,$h1,$r2		@ d3 += h1*r2
+	ldr	$s1,[sp,#32]		@ preload s1 for next block
+	umlal	r0,r1,$h0,$r2		@ d2 += h0*r2 (d2 final)
+	umlal	r2,r3,$h0,$r3		@ d3 += h0*r3 (d3 final)
+# if __ARM_ARCH__>=5 && defined(CONFIG_AEABI)
+	ldrd	$h0,$h1,[sp,#0]
+# else
+	ldr	$h0,[sp,#0]
+	ldr	$h1,[sp,#4]
+# endif
+	mov	$h2,r0			@ h2 = d2_lo
+	adds	$h3,r2,r1		@ h3 = d3_lo + d2_hi
+	ldr	r0,[sp,#16]		@ reload end pointer
+	adc	$h4,$h4,r3		@ h4 += d3_hi + C
+
+	and	r1,$h4,#-4
+	and	$h4,$h4,#3
+	add	r1,r1,r1,lsr#2		@ *=5
+	adds	$h0,$h0,r1
+	adcs	$h1,$h1,#0
+	adcs	$h2,$h2,#0
+	adcs	$h3,$h3,#0
+	adc	$h4,$h4,#0
+
+	cmp	r0,lr			@ done yet?
+	bhi	.Loop_aligned
+	b	.Ldone_blocks
+
+.Loop_unaligned:
+#endif
+	cmp	$padbit,#0
 	b	.Loop
 
 .align	4
@@ -349,8 +463,13 @@ poly1305_blocks:
 	cmp	r0,lr			@ done yet?
 	bhi	.Loop
 
+.Ldone_blocks:
 	ldr	$ctx,[sp,#12]
+#if __ARM_ARCH__<7 && !defined(__ARMEB__)
+	add	sp,sp,#48
+#else
 	add	sp,sp,#32
+#endif
 	stmdb	$ctx,{$h0-$h4}		@ store the result
 
 .Lno_data:
@@ -447,6 +566,13 @@ poly1305_emit:
 	str	$h2,[$mac,#8]
 	str	$h3,[$mac,#12]
 #else
+# if !defined(__ARMEB__)
+	tst	$mac,#3
+	bne	.Lemit_unaligned
+	stm	$mac,{$h0-$h3}
+	b	.Lemit_done
+.Lemit_unaligned:
+# endif
 	strb	$h0,[$mac,#0]
 	mov	$h0,$h0,lsr#8
 	strb	$h1,[$mac,#4]
@@ -478,6 +604,7 @@ poly1305_emit:
 	strb	$h1,[$mac,#7]
 	strb	$h2,[$mac,#11]
 	strb	$h3,[$mac,#15]
+.Lemit_done:
 #endif
 	ldmia	sp!,{r4-r11}
 #if	__ARM_ARCH__>=5
