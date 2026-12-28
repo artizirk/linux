@@ -1087,6 +1087,14 @@ static int dw_mipi_dsi_rockchip_host_attach(void *priv_data,
 	struct device *second;
 	int ret;
 
+	/*
+	 * The DSI peripheral may probe synchronously from
+	 * mipi_dsi_host_register() while ->probe() has not stored dmd yet.
+	 * Defer the DSI device until the host probe has completed.
+	 */
+	if (!dsi->dmd)
+		return -EPROBE_DEFER;
+
 	mutex_lock(&dsi->usage_mutex);
 
 	if (dsi->usage_mode != DW_DSI_USAGE_IDLE) {

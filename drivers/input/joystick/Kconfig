@@ -16,6 +16,19 @@ menuconfig INPUT_JOYSTICK
 
 if INPUT_JOYSTICK
 
+config JOYSTICK_G90_GAMEPAD
+	tristate "G90 handheld gamepad (GPIO keys, muxed ADC sticks, RGB LED)"
+	depends on OF || COMPILE_TEST
+	depends on GPIOLIB
+	depends on IIO
+	depends on LEDS_CLASS_MULTICOLOR
+	help
+	  Say Y here for the gamepad built into the G90 (RK3128) handheld:
+	  18 GPIO buttons, two analog sticks behind a 2-bit GPIO mux on one
+	  SARADC channel, and an RGB LED.
+
+	  To compile this driver as a module, choose M here.
+
 config JOYSTICK_ANALOG
 	tristate "Classic PC analog joysticks and gamepads"
 	select GAMEPORT

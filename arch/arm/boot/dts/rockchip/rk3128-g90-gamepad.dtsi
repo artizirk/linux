@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * G90 handheld gamepad: 18 GPIO buttons, muxed SARADC sticks, RGB LED.
+ *
+ * Include from rk3128-g90.dts:
+ *
+ *     #include "rk3128-g90-gamepad.dtsi"
+ *
+ * The GPIO numbers and the key order are recovered from the stock DTB and
+ * from the vendor driver's key map table (see docs/gamepad-driver-re.md).
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+
+&saradc {
+	status = "okay";
+	/* vref-supply: point this at the board's 3.0 V rail if needed. */
+};
+
+/ {
+	gamepad: gamepad {
+		compatible = "g90,gamepad";
+
+		/*
+		 * Only SARADC channel 2 is wired to the stick mux; the stock DT
+		 * lists channels 0..3 but the vendor driver only opens
+		 * "button2".
+		 */
+		io-channels = <&saradc 2>;
+		io-channel-names = "sticks";
+
+		/*
+		 * 2-bit mux: 00 = left Y, 01 = left X,
+		 *           10 = right X, 11 = right Y.
+		 */
+		mux-gpios = <&gpio0 RK_PB1 GPIO_ACTIVE_HIGH>,
+			    <&gpio0 RK_PB4 GPIO_ACTIVE_HIGH>;
+
+		key-gpios = <&gpio2 RK_PC6 GPIO_ACTIVE_LOW>,	/* 0  BTN_TR      */
+			    <&gpio2 RK_PC7 GPIO_ACTIVE_LOW>,	/* 1  BTN_TR2     */
+			    <&gpio2 RK_PD0 GPIO_ACTIVE_LOW>,	/* 2  BTN_TL      */
+			    <&gpio2 RK_PD1 GPIO_ACTIVE_LOW>,	/* 3  BTN_TL2     */
+			    <&gpio0 RK_PA2 GPIO_ACTIVE_LOW>,	/* 4  BTN_SOUTH   */
+			    <&gpio1 RK_PA3 GPIO_ACTIVE_LOW>,	/* 5  BTN_EAST    */
+			    <&gpio0 RK_PC1 GPIO_ACTIVE_LOW>,	/* 6  BTN_NORTH   */
+			    <&gpio2 RK_PD5 GPIO_ACTIVE_LOW>,	/* 7  BTN_WEST    */
+			    <&gpio3 RK_PC7 GPIO_ACTIVE_LOW>,	/* 8  BTN_DPAD_LEFT  */
+			    <&gpio3 RK_PC6 GPIO_ACTIVE_LOW>,	/* 9  BTN_DPAD_RIGHT */
+			    <&gpio3 RK_PD3 GPIO_ACTIVE_LOW>,	/* 10 BTN_DPAD_UP    */
+			    <&gpio3 RK_PD2 GPIO_ACTIVE_LOW>,	/* 11 BTN_DPAD_DOWN  */
+			    <&gpio3 RK_PD7 GPIO_ACTIVE_LOW>,	/* 12 BTN_SELECT  */
+			    <&gpio3 RK_PB3 GPIO_ACTIVE_LOW>,	/* 13 BTN_START   */
+			    <&gpio0 RK_PB6 GPIO_ACTIVE_LOW>,	/* 14 KEY_F10     */
+			    <&gpio2 RK_PA0 GPIO_ACTIVE_LOW>,	/* 15 KEY_VOLUMEDOWN */
+			    <&gpio1 RK_PB3 GPIO_ACTIVE_LOW>,	/* 16 BTN_THUMBL  */
+			    <&gpio1 RK_PB0 GPIO_ACTIVE_LOW>;	/* 17 BTN_THUMBR  */
+
+		linux,keycodes = <BTN_TR BTN_TR2 BTN_TL BTN_TL2
+				  BTN_SOUTH BTN_EAST BTN_NORTH BTN_WEST
+				  BTN_DPAD_LEFT BTN_DPAD_RIGHT BTN_DPAD_UP BTN_DPAD_DOWN
+				  BTN_SELECT BTN_START KEY_F10 KEY_VOLUMEDOWN
+				  BTN_THUMBL BTN_THUMBR>;
+
+		red-gpios   = <&gpio3 RK_PC5 GPIO_ACTIVE_HIGH>;
+		green-gpios = <&gpio1 RK_PA7 GPIO_ACTIVE_HIGH>;
+		blue-gpios  = <&gpio3 RK_PC4 GPIO_ACTIVE_HIGH>;
+
+		poll-interval-ms = <20>;
+		debounce-samples = <2>;
+		g90,full-scale-mv = <3300>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&gamepad_pins>;
+	};
+};

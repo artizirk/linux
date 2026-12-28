@@ -553,6 +553,17 @@ config CHARGER_PF1550
 	  This driver can also be built as a module. If so, the module will be
 	  called pf1550-charger.
 
+config BATTERY_RK30_ADC
+	tristate "Rockchip RK30/RK312x ADC battery gauge"
+	depends on OF && IIO
+	depends on GPIOLIB || COMPILE_TEST
+	help
+	  Say Y here to enable the ADC battery gauge used on Rockchip
+	  RK312x handhelds.  It reads the battery voltage through SARADC
+	  and a resistor divider described by the "bat_table" property,
+	  and reports capacity, voltage and charging status through the
+	  power_supply class.  It can also be built as a module.
+
 config BATTERY_RX51
 	tristate "Nokia RX-51 (N900) battery driver"
 	depends on TWL4030_MADC
