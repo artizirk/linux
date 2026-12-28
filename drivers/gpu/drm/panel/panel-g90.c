@@ -19,6 +19,7 @@
 
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
+#include <drm/drm_of.h>
 #include <drm/drm_panel.h>
 
 struct g90_panel {
@@ -26,6 +27,7 @@ struct g90_panel {
 	struct mipi_dsi_device *dsi;
 	struct regulator *power;
 	struct gpio_desc *reset;
+	enum drm_panel_orientation orientation;
 };
 
 static inline struct g90_panel *panel_to_g90(struct drm_panel *panel)
@@ -179,6 +181,7 @@ static const struct drm_display_mode g90_panel_mode = {
 static int g90_panel_get_modes(struct drm_panel *panel,
 			       struct drm_connector *connector)
 {
+	struct g90_panel *ctx = panel_to_g90(panel);
 	struct drm_display_mode *mode;
 
 	mode = drm_mode_duplicate(connector->dev, &g90_panel_mode);
@@ -190,9 +193,17 @@ static int g90_panel_get_modes(struct drm_panel *panel,
 
 	connector->display_info.width_mm = mode->width_mm;
 	connector->display_info.height_mm = mode->height_mm;
+	drm_connector_set_panel_orientation(connector, ctx->orientation);
 	drm_mode_probed_add(connector, mode);
 
 	return 1;
+}
+
+static enum drm_panel_orientation g90_panel_get_orientation(struct drm_panel *panel)
+{
+	struct g90_panel *ctx = panel_to_g90(panel);
+
+	return ctx->orientation;
 }
 
 static const struct drm_panel_funcs g90_panel_funcs = {
@@ -201,6 +212,7 @@ static const struct drm_panel_funcs g90_panel_funcs = {
 	.disable	= g90_panel_disable,
 	.unprepare	= g90_panel_unprepare,
 	.get_modes	= g90_panel_get_modes,
+	.get_orientation = g90_panel_get_orientation,
 };
 
 static int g90_panel_probe(struct mipi_dsi_device *dsi)
@@ -213,6 +225,10 @@ static int g90_panel_probe(struct mipi_dsi_device *dsi)
 				   &g90_panel_funcs, DRM_MODE_CONNECTOR_DSI);
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
+
+	ret = drm_of_get_panel_orientation(dev->of_node, &ctx->orientation);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "failed to get panel orientation\n");
 
 	ctx->power = devm_regulator_get(dev, "power");
 	if (IS_ERR(ctx->power))

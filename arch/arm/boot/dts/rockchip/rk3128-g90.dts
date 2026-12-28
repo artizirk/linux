@@ -402,6 +402,7 @@
 		backlight = <&backlight>;
 		power-supply = <&vcc3v3_lcd_n>;
 		reset-gpios = <&gpio0 RK_PD0 GPIO_ACTIVE_LOW>;
+		rotation = <90>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&lcd_reset_pin>;
 
