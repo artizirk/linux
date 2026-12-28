@@ -185,6 +185,11 @@ static int cistpl_funce_func(struct mmc_card *card, struct sdio_func *func,
 	vsn = func->card->cccr.sdio_vsn;
 	min_size = (vsn == SDIO_SDIO_REV_1_00) ? 28 : 42;
 
+	/* TPLFE_MAX_BLK_SIZE lives at offset 12..13; reject tuples too short
+	 * to contain it even for the lenient RK912 quirk. */
+	if (size < 14)
+		return -EINVAL;
+
 	if (size == 28 && vsn == SDIO_SDIO_REV_1_10) {
 		pr_warn("%s: card has broken SDIO 1.1 CIS, forcing SDIO 1.0\n",
 			mmc_hostname(card->host));

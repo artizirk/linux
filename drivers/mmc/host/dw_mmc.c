@@ -388,13 +388,15 @@ static u32 dw_mci_prepare_command(struct mmc_host *mmc, struct mmc_command *cmd)
 	    (cmd->opcode == SD_IO_RW_DIRECT &&
 	     ((cmd->arg >> 9) & 0x1FFFF) == SDIO_CCCR_ABORT))
 		cmdr |= SDMMC_CMD_STOP;
-	else if (cmd->opcode == SD_IO_RW_DIRECT)
+	else if (cmd->opcode == SD_IO_RW_DIRECT) {
 		/*
-		 * CMD52 has no data phase but must still wait for any
-		 * previous CMD53 data transfer to complete.
+		 * On the RK912 WiFi host, CMD52 has no data phase but must
+		 * still wait for any previous CMD53 data transfer to
+		 * complete.
 		 */
-		cmdr |= SDMMC_CMD_PRV_DAT_WAIT;
-	else if (cmd->opcode != MMC_SEND_STATUS && cmd->data)
+		if (host->mmc->caps2 & MMC_CAP2_WIFI_RK912)
+			cmdr |= SDMMC_CMD_PRV_DAT_WAIT;
+	} else if (cmd->opcode != MMC_SEND_STATUS && cmd->data)
 		cmdr |= SDMMC_CMD_PRV_DAT_WAIT;
 
 	if (cmd->opcode == SD_SWITCH_VOLTAGE) {

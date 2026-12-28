@@ -41,13 +41,14 @@ static irqreturn_t sv6160_gpio_irq_thread(int irq, void *dev_id)
 	 * as soon as it is unmasked; the sleep turns that spin into a 1 ms poll
 	 * for the few ms either window lasts.  Draining while suspended did
 	 * CMD53s against a host being clock-gated and set sdio_wedged. */
-	if (!sc || !sc->is_firmware_loaded || sc->is_suspended) {
+	if (!sc || !READ_ONCE(sc->is_firmware_loaded) ||
+	    READ_ONCE(sc->is_suspended)) {
 		usleep_range(1000, 2000);
 		return IRQ_HANDLED;
 	}
 	sc->gpio_irq_count++;
 	dev_dbg(&sc->func->dev, "GPIOIRQ #%u\n", sc->gpio_irq_count);
-	sc->gpio_irq_pending = true;
+	atomic_set(&sc->gpio_irq_pending, 1);
 	sv6160_rx_drain(sc);
 
 	return IRQ_HANDLED;
@@ -60,9 +61,9 @@ static void sv6160_sdio_irq_handler(struct sdio_func *func)
 {
 	struct sv6160_softc *sc = sdio_get_drvdata(func);
 
-	if (sc && sc->is_firmware_loaded) {
+	if (sc && READ_ONCE(sc->is_firmware_loaded)) {
 		sc->gpio_irq_count++;  /* reuse counter for diagnostics */
-		sc->gpio_irq_pending = true;
+		atomic_set(&sc->gpio_irq_pending, 1);
 		/* Do NOT reset last_recv_len — same reasoning as GPIO
 		 * handler.  Only rpu_send_cmd resets the stale guard
 		 * (after sending a command that expects a response). */
@@ -158,7 +159,7 @@ int sv6160_sdio_fw_reboot(struct sv6160_softc *sc)
 	struct sdio_func *func = sc->func;
 	int ret;
 
-	sc->is_firmware_loaded = false;
+	WRITE_ONCE(sc->is_firmware_loaded, false);
 
 	sdio_claim_host(func);
 	ret = mmc_hw_reset(func->card);
@@ -181,7 +182,7 @@ int sv6160_sdio_fw_reboot(struct sv6160_softc *sc)
 	ret = sv6160_boot_firmware(sc);
 	dev_info(&func->dev, "fw_reboot: fresh firmware boot ret=%d\n", ret);
 	if (!ret)
-		sc->is_firmware_loaded = true;   /* IRQ paths may drain again */
+		WRITE_ONCE(sc->is_firmware_loaded, true); /* IRQ paths may drain */
 	return ret;
 }
 
@@ -201,14 +202,28 @@ static int __maybe_unused sv6160_pm_suspend(struct device *dev)
 	mmc_pm_flag_t        flags = MMC_PM_KEEP_POWER;
 	int                  ret;
 
-	if (!sc || !sc->is_firmware_loaded)
+	if (!sc || !READ_ONCE(sc->is_firmware_loaded))
 		return 0;
 
 	dev_info(sc->dev, "PM suspend: started=%d assoc=%d\n",
 		 sc->is_started, sc->assoc);
-	sc->is_suspended = true;
+	WRITE_ONCE(sc->is_suspended, true);
+	/* Stop the threaded host-wake drain and every work item that can issue
+	 * SDIO I/O before the host controller is suspended. */
+	if (sc->host_wake_irq > 0)
+		synchronize_irq(sc->host_wake_irq);
+	cancel_work_sync(&sc->tx_work);
+	cancel_delayed_work_sync(&sc->tx_resync);
+	cancel_delayed_work_sync(&sc->tx_rx_poll);
+	cancel_delayed_work_sync(&sc->scan_work);
+	cancel_delayed_work_sync(&sc->scan_poll);
+	cancel_delayed_work_sync(&sc->scan_timeout);
+	cancel_delayed_work_sync(&sc->cmd_gate_work);
+	cancel_delayed_work_sync(&sc->fwpeek_work);
+	cancel_delayed_work_sync(&sc->roc_timeout);
 	cancel_delayed_work_sync(&sc->rx_poll);
 	cancel_work_sync(&sc->rx_work);
+	cancel_work_sync(&sc->recover_work);
 
 	sv6160_stop_queues(sc);
 	sv6160_notify_pm(sc, 0);  /* sleep */
@@ -232,7 +247,7 @@ static int __maybe_unused sv6160_pm_resume(struct device *dev)
 
 	dev_info(sc->dev, "PM resume: started=%d assoc=%d\n",
 		 sc->is_started, sc->assoc);
-	sc->is_suspended = false;
+	WRITE_ONCE(sc->is_suspended, false);
 	sv6160_notify_pm(sc, 1);  /* wakeup */
 	sv6160_start_queues(sc);
 
@@ -247,6 +262,44 @@ static int __maybe_unused sv6160_pm_resume(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(sv6160_pm_ops, sv6160_pm_suspend, sv6160_pm_resume);
 
+/* Register the level-triggered OOB host-wake IRQ only after boot_firmware()
+ * has cleared the power-on GPIO state and core_init() has allocated rx_buf
+ * and initialized all work items.  Registering it earlier made the threaded
+ * handler spin in 1-2 ms sleeps against a line left high by the boot ROM. */
+static void sv6160_register_gpio_irq(struct sv6160_softc *sc,
+				     struct sdio_func *func)
+{
+	struct device_node *np = func->dev.of_node;
+	int ret;
+
+	if (np) {
+		sc->host_wake_irq = of_irq_get_byname(np, "host-wake");
+		if (sc->host_wake_irq <= 0)
+			sc->host_wake_irq = of_irq_get(np, 0);
+	}
+	if (sc->host_wake_irq <= 0)
+		return;
+
+	/* Vendor model: THREADED IRQ, NULL primary + IRQF_ONESHOT.
+	 * The DTS trigger (LEVEL_HIGH) is kept; the kernel masks the level line
+	 * on assert and unmasks after the thread drains and ACKs the firmware.
+	 * No IRQF_NO_SUSPEND: it is documented as incompatible with the
+	 * enable_irq_wake() below and kept the thread draining a suspended host. */
+	ret = devm_request_threaded_irq(&func->dev, sc->host_wake_irq,
+					NULL, sv6160_gpio_irq_thread,
+					IRQF_ONESHOT, "sv6160", sc);
+	if (ret) {
+		dev_warn(&func->dev, "GPIO IRQ %d failed: %d\n",
+			 sc->host_wake_irq, ret);
+		sc->host_wake_irq = 0;
+	} else {
+		enable_irq_wake(sc->host_wake_irq);
+		dev_info(&func->dev,
+			 "GPIO IRQ %d registered (threaded, ONESHOT)\n",
+			 sc->host_wake_irq);
+	}
+}
+
 /*
  * Probe — only bind to SDIO function 1 (function 2 is unused/BT).
  * The vendor rk915 driver only uses function 1 for all WiFi I/O.
@@ -256,6 +309,7 @@ static int sv6160_probe(struct sdio_func *func,
 {
 	struct sv6160_softc *sc;
 	struct ieee80211_hw *hw;
+	bool pm_runtime_on = false;
 	int ret;
 
 	dev_info(&func->dev, "SV6160 (RK915) probe: func=%d vendor=0x%04x device=0x%04x\n",
@@ -356,6 +410,7 @@ static int sv6160_probe(struct sdio_func *func,
 	sc->func = func;
 	sc->hw   = hw;
 	sc->dev  = &func->dev;
+	sc->host_wake_irq = 0;
 	mutex_init(&sc->lock);
 
 	/* sdio_memcpy_toio() builds a scatterlist with virt_to_page(), which
@@ -365,19 +420,20 @@ static int sv6160_probe(struct sdio_func *func,
 				       GFP_KERNEL);
 	if (!sc->sdio_bounce) {
 		ret = -ENOMEM;
-		goto err_free;
+		goto err_free_hw;
 	}
 
 	sdio_set_drvdata(func, sc);
 
 	pm_runtime_set_active(&func->dev);
 	pm_runtime_enable(&func->dev);
+	pm_runtime_on = true;
 
-	/* Register BOTH SDIO in-band IRQ and GPIO level-triggered IRQ.
-	 * SDIO in-band may not fire (firmware/host controller issue).
-	 * GPIO level-triggered (DTS: IRQ_TYPE_LEVEL_HIGH) should fire
-	 * whenever the chip has data, staying HIGH until clear+notify.
-	 * Previous IRQF_TRIGGER_RISING was wrong — only fired during boot. */
+	/* Register the SDIO in-band IRQ before firmware boot.  Its handler
+	 * gates on is_firmware_loaded, which core_init raises only once the
+	 * drain has its buffer, works and completion to land in.  The GPIO
+	 * host-wake IRQ is registered after firmware boot + core_init below so
+	 * it cannot spin on the power-on GPIO level before that state exists. */
 	sdio_claim_host(func);
 	ret = sdio_claim_irq(func, sv6160_sdio_irq_handler);
 	sdio_release_host(func);
@@ -386,50 +442,8 @@ static int sv6160_probe(struct sdio_func *func,
 	else
 		dev_info(&func->dev, "SDIO in-band IRQ registered\n");
 
-	/* Always register GPIO IRQ — level-triggered from DTS */
-	{
-		struct device_node *np = func->dev.of_node;
-
-		if (np) {
-			sc->host_wake_irq = of_irq_get_byname(np, "host-wake");
-			if (sc->host_wake_irq <= 0)
-				sc->host_wake_irq = of_irq_get(np, 0);
-		}
-
-		if (sc->host_wake_irq > 0) {
-			/* Vendor model: THREADED IRQ, NULL primary + IRQF_ONESHOT.
-			 * The DTS trigger (LEVEL_HIGH) is kept; the kernel masks the
-			 * level line on assert and unmasks after the thread drains
-			 * and ACKs the firmware.  No IRQF_NO_SUSPEND: it is documented as
-			 * incompatible with the enable_irq_wake() below (suspend-and-
-			 * interrupts.rst), and it kept the thread draining a suspended
-			 * host.  With the wake armed the PM core does NOT mask the line
-			 * for the suspend -- suspend_device_irq() takes the
-			 * irqd_is_wakeup_set() branch, sets IRQD_WAKEUP_ARMED and returns
-			 * before any __disable_irq().  The first assertion after that is
-			 * what disables it, marks it pending and aborts the suspend in
-			 * progress.  The thread also refuses to drain while is_suspended. */
-			ret = devm_request_threaded_irq(&func->dev, sc->host_wake_irq,
-					       NULL, sv6160_gpio_irq_thread,
-					       IRQF_ONESHOT,
-					       "sv6160", sc);
-			if (ret) {
-				dev_warn(&func->dev, "GPIO IRQ %d failed: %d\n",
-					 sc->host_wake_irq, ret);
-				sc->host_wake_irq = 0;
-			} else {
-				enable_irq_wake(sc->host_wake_irq);
-				dev_info(&func->dev, "GPIO IRQ %d registered (threaded, ONESHOT)\n",
-					 sc->host_wake_irq);
-			}
-		}
-	}
-
-	/* Boot firmware and register with mac80211.  Both IRQ paths are already
-	 * registered and gate on is_firmware_loaded, which core_init raises only
-	 * once the drain has its buffer, works and completion to land in.  It
-	 * used to flip inside boot_firmware, before any of that existed, so an
-	 * early host-wake could drain into a NULL rx_buf. */
+	/* Boot firmware, allocate/init core state, then expose the mac80211
+	 * device and connect the GPIO host-wake IRQ. */
 	ret = sv6160_boot_firmware(sc);
 	if (ret == 0)
 		ret = sv6160_core_init(sc);
@@ -437,23 +451,12 @@ static int sv6160_probe(struct sdio_func *func,
 	if (ret)
 		goto err_free;
 
+	sv6160_register_gpio_irq(sc, func);
 	return 0;
 
 err_free:
-	/* Tear the interrupts down BEFORE ieee80211_free_hw(), which frees sc --
-	 * both handlers take sc as their data.
-	 *
-	 * The GPIO IRQ is devm-managed, so it would otherwise stay live until the
-	 * device unbinds, and that happens only after probe returns: a host-wake
-	 * arriving in that window would run the threaded handler against freed
-	 * memory.  The in-band SDIO IRQ is not devm-managed at all, and leaving it
-	 * claimed is why the load after a failed probe reports
-	 * "sdio_claim_irq failed: -16" and silently drops to GPIO-only.  Observed
-	 * exactly that after a probe that failed on a missing firmware file.
-	 *
-	 * sdio_release_irq() is safe even when the claim above failed; it is a
-	 * no-op on the handler and just clears the CCCR enable bit.
-	 */
+	/* Tear everything down BEFORE ieee80211_free_hw(), which frees sc --
+	 * both handlers take sc as their data. */
 	if (sc->host_wake_irq > 0) {
 		disable_irq_wake(sc->host_wake_irq);
 		devm_free_irq(&func->dev, sc->host_wake_irq, sc);
@@ -463,14 +466,17 @@ err_free:
 	sdio_release_host(func);
 	/* Freeing the IRQs synchronises their handlers but does not flush a
 	 * work item one of them already queued (the in-band handler and the
-	 * drain's OOM re-arm both schedule rx_work), and core_init has run far
+	 * drain's OOM re-arm both schedule rx_work).  core_init has run far
 	 * enough to have INIT_WORK'd it whenever the failure came from
 	 * register_hw. */
-	sc->is_firmware_loaded = false;
+	WRITE_ONCE(sc->is_firmware_loaded, false);
 	if (sc->rx_work.func)
 		cancel_work_sync(&sc->rx_work);
-
-	pm_runtime_disable(&func->dev);
+	if (pm_runtime_on)
+		pm_runtime_disable(&func->dev);
+	ieee80211_free_hw(hw);
+	goto err_disable;
+err_free_hw:
 	ieee80211_free_hw(hw);
 err_disable:
 	sdio_claim_host(func);
@@ -486,20 +492,13 @@ static void sv6160_remove(struct sdio_func *func)
 	if (!sc)
 		return;
 
-	/* Stop both handlers dispatching BEFORE core_exit, whose last statement is
-	 * ieee80211_unregister_hw(): an event drained in that window reaches
-	 * handlers that call into a wiphy being torn down (SCAN_COMPLETE ->
-	 * ieee80211_scan_completed() after wiphy_unregister()'s final cancel).
-	 * Clearing the flag is enough and costs nothing here -- the only command
-	 * the teardown sends, remove_vif, is fire-and-forget and waits for no
-	 * reply. */
-	sc->is_firmware_loaded = false;
-
-	sv6160_core_exit(sc);
-	/* Now free them for real, still BEFORE ieee80211_free_hw() frees sc: devm
-	 * would do it only after this function returns, i.e. after the softc is
-	 * gone, and on the rung-2 host re-create that runs this remove() the level
-	 * line is typically stuck high with the thread mid-drain. */
+	/* Stop both handlers and flush their threads BEFORE core_exit(), whose
+	 * last statement is ieee80211_unregister_hw(): an event drained in that
+	 * window reaches handlers that call into a wiphy being torn down
+	 * (SCAN_COMPLETE -> ieee80211_scan_completed() after wiphy_unregister()'s
+	 * final cancel).  free_irq() also waits for a threaded handler that is
+	 * already mid-drain on this level line. */
+	WRITE_ONCE(sc->is_firmware_loaded, false);
 	if (sc->host_wake_irq > 0) {
 		disable_irq_wake(sc->host_wake_irq);
 		devm_free_irq(&func->dev, sc->host_wake_irq, sc);
@@ -507,7 +506,10 @@ static void sv6160_remove(struct sdio_func *func)
 	sdio_claim_host(func);
 	sdio_release_irq(func);
 	sdio_release_host(func);
-	cancel_work_sync(&sc->rx_work);   /* an in-band IRQ may have re-queued it */
+
+	/* Cancels every work/timer that can touch sc or the bus, then
+	 * unregisters mac80211. */
+	sv6160_core_exit(sc);
 	pm_runtime_disable(&func->dev);
 
 	ieee80211_free_hw(sc->hw);

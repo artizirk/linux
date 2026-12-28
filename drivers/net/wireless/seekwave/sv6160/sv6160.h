@@ -13,7 +13,9 @@
 #define _SV6160_H_
 
 #include <linux/mmc/sdio_func.h>
+#include <linux/atomic.h>
 #include <linux/completion.h>
+#include <linux/rcupdate.h>
 #include <linux/timer.h>
 #include <linux/debugfs.h>
 #include <net/mac80211.h>
@@ -1152,7 +1154,8 @@ struct sv6160_softc {
 
 	/* GPIO interrupt */
 	int                      host_wake_irq;
-	bool                     gpio_irq_pending;  /* GPIO fired, data ready */
+	/* Set by any RX trigger, consumed under sc->lock by the drain. */
+	atomic_t                 gpio_irq_pending;
 	u32                      gpio_irq_count;    /* total GPIO IRQs received */
 
 	/* debugfs */
@@ -1183,7 +1186,7 @@ struct sv6160_softc {
 	u32                      recover_count;
 
 	/* mac80211 state */
-	struct ieee80211_vif    *vif;
+	struct ieee80211_vif __rcu *vif;
 	/* Copy of vif->addr, taken in .add_interface while the VIF is alive.
 	 * VIF_CFG is also sent from paths that run during VIF teardown, where
 	 * dereferencing sc->vif rebooted the board; and wiphy->perm_addr is NOT
@@ -1222,6 +1225,7 @@ struct sv6160_softc {
 	u8                       cur_channel;       /* last channel programmed (for VIF op_channel) */
 	struct ieee80211_scan_request *scan_request;
 	bool                     scan_in_progress;
+	spinlock_t               scan_lock;
 	bool                     operating;    /* a BSSID is programmed (connecting/associated) — hold the operating channel, don't sweep off it */
 	bool                     assoc;        /* association completed (STA_CONN sent) */
 	int                      scan_ch_idx;  /* current channel in sweep */
@@ -1278,7 +1282,8 @@ int  sv6160_rpu_roc(struct sv6160_softc *sc, u32 ctrl, u32 channel,
 		    u32 duration, u32 type);
 
 /* RPU Event Processing */
-void sv6160_rpu_process_event(struct sv6160_softc *sc, struct sk_buff *skb);
+void sv6160_rpu_process_event(struct sv6160_softc *sc, struct sk_buff *skb,
+			      bool in_batch);
 void sv6160_rpu_rx_frame(struct sv6160_softc *sc, struct sk_buff *skb);
 void sv6160_rpu_process_rx_batch(struct sv6160_softc *sc, struct sk_buff *skb);
 

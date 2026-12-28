@@ -516,7 +516,7 @@ static inline void sv6160_mark_active(struct sv6160_softc *sc);
  * TX path is enabled) should reset last_recv_len=0 before calling. */
 static void sv6160_trigger_rx(struct sv6160_softc *sc)
 {
-	sc->gpio_irq_pending = true;
+	atomic_set(&sc->gpio_irq_pending, 1);
 	schedule_work(&sc->rx_work);
 }
 
@@ -561,6 +561,39 @@ static int sv6160_tx_reclaim_all(struct sv6160_softc *sc,
 static void sv6160_tx_drop_all(struct sv6160_softc *sc);
 static void sv6160_quiesce_for_bringup(struct sv6160_softc *sc);
 
+/* Finish a scan exactly once.  Completion can come from an RPU event (while
+ * the RX drain holds sc->lock), the scan timeout work, mac80211's cancel
+ * callback or a recovery path; serializing the request pointer and the
+ * in_progress flag through scan_lock prevents two callers from both calling
+ * ieee80211_scan_completed() on the same request.  sync_cancel must only be
+ * used from contexts that do not hold sc->lock (the scan work may be blocked
+ * waiting for it). */
+static void sv6160_scan_finish(struct sv6160_softc *sc, bool aborted,
+			       bool sync_cancel)
+{
+	struct ieee80211_scan_request *req;
+	struct cfg80211_scan_info info = { .aborted = aborted };
+	unsigned long flags;
+
+	spin_lock_irqsave(&sc->scan_lock, flags);
+	req = sc->scan_request;
+	sc->scan_request = NULL;
+	sc->scan_in_progress = false;
+	spin_unlock_irqrestore(&sc->scan_lock, flags);
+
+	if (sync_cancel) {
+		cancel_delayed_work_sync(&sc->scan_timeout);
+		cancel_delayed_work_sync(&sc->scan_poll);
+		cancel_delayed_work_sync(&sc->scan_work);
+	} else {
+		cancel_delayed_work(&sc->scan_timeout);
+		cancel_delayed_work(&sc->scan_poll);
+		cancel_delayed_work(&sc->scan_work);
+	}
+	if (req)
+		ieee80211_scan_completed(sc->hw, &info);
+}
+
 /* Finish a hardware scan from our side (aborted) without asking the
  * firmware, for the paths where it cannot answer: a bus wedge that is about to
  * restart_hw (mac80211 WARNs if a hw scan is still in progress there, and
@@ -568,16 +601,7 @@ static void sv6160_quiesce_for_bringup(struct sv6160_softc *sc);
  * quiesce before a re-upload. */
 static void sv6160_scan_abort_local(struct sv6160_softc *sc)
 {
-	cancel_delayed_work_sync(&sc->scan_timeout);
-	cancel_delayed_work_sync(&sc->scan_poll);
-	cancel_delayed_work_sync(&sc->scan_work);
-	if (sc->scan_request) {
-		struct cfg80211_scan_info info = { .aborted = true };
-
-		ieee80211_scan_completed(sc->hw, &info);
-		sc->scan_request = NULL;
-	}
-	sc->scan_in_progress = false;
+	sv6160_scan_finish(sc, true, true);
 }
 
 /* 2.4 GHz Channel Table (channels 1-14) */
@@ -841,7 +865,12 @@ bool sv6160_rebind_sdio_host(struct sdio_func *func)
 	}
 	INIT_WORK(&rb->work, sv6160_host_rebind_fn);
 	rb->host_dev = get_device(host_dev);
-	queue_work(system_unbound_wq, &rb->work);
+	if (!queue_work(system_unbound_wq, &rb->work)) {
+		put_device(rb->host_dev);
+		module_put(THIS_MODULE);
+		kfree(rb);
+		goto unclaim;
+	}
 	return true;
 
 unclaim:
@@ -935,12 +964,6 @@ int sv6160_sdio_write_data(struct sv6160_softc *sc, u32 addr,
 	 * COMMAND_PROC_DONE), whichever context the drain runs in. */
 	locked = sv6160_lock(sc);
 
-	/* Copy into lowmem because sg_set_buf()/virt_to_page() cannot handle
-	 * vmalloc buffers (VMAP_STACK start_cmd, firmware blobs, etc.). */
-	memcpy(bounce, buf, len);
-	if (xfer_len > len)
-		memset(bounce + len, 0, xfer_len - len);
-
 	/* Retry on transient -110/-EBUSY, holding the host across retries,
 	 * matching how the vendor tolerates an isolated busy: wait briefly and
 	 * try again rather than resetting.  The whole transaction stays under
@@ -963,6 +986,15 @@ int sv6160_sdio_write_data(struct sv6160_softc *sc, u32 addr,
 	 * whole transaction stays under one claim per attempt so an RX read
 	 * cannot slip between retries of the same write. */
 	for (;;) {
+		/* Copy into lowmem because sg_set_buf()/virt_to_page() cannot
+		 * handle vmalloc buffers (VMAP_STACK start_cmd, firmware blobs,
+		 * etc.).  Re-copy after every -EBUSY retry: sc->sdio_bounce is
+		 * shared and the retry path drops sc->lock while sleeping, so
+		 * another writer may have overwritten it meanwhile. */
+		memcpy(bounce, buf, len);
+		if (xfer_len > len)
+			memset(bounce + len, 0, xfer_len - len);
+
 		sdio_claim_host(sc->func);
 		ret = sdio_memcpy_toio(sc->func, addr, bounce, xfer_len);
 		sdio_release_host(sc->func);
@@ -1199,29 +1231,28 @@ int sv6160_sdio_write_tx(struct sv6160_softc *sc, void *desc, size_t desc_len,
 		 * the chip has already taken the descriptor and some bodies. */
 		t0 = ktime_get();
 		for (i = 0; i < n_bodies; i++) {
-			/* Only pad into space the skb actually owns -- reading
-			 * past skb->end to round up a transfer would be an
-			 * out-of-bounds read. */
-			size_t blen = sv6160_tx_xfer_len(sc, bodies[i]->len);
-
-			if (blen > bodies[i]->len &&
-			    blen - bodies[i]->len > skb_tailroom(bodies[i]))
-				blen = ALIGN(bodies[i]->len, 4);
+			size_t len = bodies[i]->len;
+			size_t blen = sv6160_tx_xfer_len(sc, len);
+			bool need_bounce = blen > len ||
+					   !sv6160_dma_ok(bodies[i]->data, blen);
 
 			src = bodies[i]->data;
-			if (!sv6160_dma_ok(src, blen)) {
-				if (mod_tx_dma && bounce &&
-				    blen <= SV6160_TX_CMD_BUF) {
-					/* Same bytes, same length -- only the
-					 * source address changes, so the chip
-					 * cannot tell.  Pad bytes are zeroed
-					 * rather than read from past the frame. */
-					memcpy(bounce, src, bodies[i]->len);
-					if (blen > bodies[i]->len)
-						memset(bounce + bodies[i]->len,
-						       0,
-						       blen - bodies[i]->len);
+			if (need_bounce) {
+				/* Always bounce when padding is needed so the
+				 * pad bytes are zeroed in our own buffer and
+				 * never read from past skb->end. */
+				if (bounce && blen <= SV6160_TX_CMD_BUF &&
+				    (blen != len || mod_tx_dma)) {
+					memcpy(bounce, src, len);
+					if (blen > len)
+						memset(bounce + len, 0,
+						       blen - len);
 					src = bounce;
+				} else if (blen > len) {
+					/* No bounce space: send the exact
+					 * frame length rather than over-read. */
+					blen = len;
+					sc->txs_body_pio++;
 				} else {
 					sc->txs_body_pio++;
 				}
@@ -1230,7 +1261,7 @@ int sv6160_sdio_write_tx(struct sv6160_softc *sc, void *desc, size_t desc_len,
 					       src, blen);
 			if (ret)
 				break;
-			sc->txs_body_bytes += bodies[i]->len;
+			sc->txs_body_bytes += len;
 		}
 		sc->txs_body_us_sum += ktime_to_us(ktime_sub(ktime_get(), t0));
 		sdio_release_host(sc->func);
@@ -1684,6 +1715,7 @@ int sv6160_rpu_scan(struct sv6160_softc *sc,
 {
 	struct rpu_cmd_scan *cmd;
 	struct cfg80211_scan_request *sreq = &req->req;
+	unsigned long flags;
 	size_t cmd_size;
 	int i, ret;
 
@@ -1744,8 +1776,10 @@ int sv6160_rpu_scan(struct sv6160_softc *sc,
 	 * switching internally. Pre-programming caused CH_PROG_DONE
 	 * timeout (28-byte response blocked by stale guard). */
 
+	spin_lock_irqsave(&sc->scan_lock, flags);
 	sc->scan_request = req;
 	sc->scan_in_progress = true;
+	spin_unlock_irqrestore(&sc->scan_lock, flags);
 	/* Use RPU_CMD_SCAN (1) — goes through tier-2 LMAC processor.
 	 * Gamely uses this path (NOT pkt_type 0x16 which breaks GPIO).
 	 * The LMAC processor handles scan AND WiFi RX frame delivery. */
@@ -1753,8 +1787,10 @@ int sv6160_rpu_scan(struct sv6160_softc *sc,
 	dev_info(sc->dev, "scan sent: %d ch, id=RPU_CMD_SCAN(%d), size=%zu, ret=%d\n",
 		 le32_to_cpu(cmd->n_channel), RPU_CMD_SCAN, cmd_size, ret);
 	if (ret) {
+		spin_lock_irqsave(&sc->scan_lock, flags);
 		sc->scan_request = NULL;
 		sc->scan_in_progress = false;
+		spin_unlock_irqrestore(&sc->scan_lock, flags);
 	}
 
 	kfree(cmd);
@@ -2622,16 +2658,26 @@ int sv6160_rpu_roc(struct sv6160_softc *sc, u32 ctrl, u32 channel,
  * sleep -- ieee80211_cqm_rssi_notify() is safe from atomic context.
  */
 static void sv6160_cqm_sample(struct sv6160_softc *sc,
-			      const struct ieee80211_hdr *wh, s8 signal)
+			      const struct ieee80211_hdr *wh,
+			      unsigned int len, s8 signal)
 {
+	struct ieee80211_vif *vif;
 	int avg;
 
-	if (mod_cqm < 2 || !sc->assoc || !sc->cqm_thold || !sc->vif)
+	if (mod_cqm < 2 || !sc->assoc || !sc->cqm_thold ||
+	    len < offsetof(struct ieee80211_hdr, addr2) + ETH_ALEN)
 		return;
 	/* Only the AP we are associated to says anything about link quality. */
 	if (is_zero_ether_addr(sc->cqm_bssid) ||
 	    !ether_addr_equal(wh->addr2, sc->cqm_bssid))
 		return;
+
+	rcu_read_lock();
+	vif = rcu_dereference(sc->vif);
+	if (!vif) {
+		rcu_read_unlock();
+		return;
+	}
 
 	/* EWMA in 1/8 dBm units. */
 	if (!sc->cqm_avg_valid) {
@@ -2654,7 +2700,7 @@ static void sv6160_cqm_sample(struct sv6160_softc *sc,
 			 "CQM: RSSI %d dBm below %d dBm (thold %d - hyst %u) -> LOW\n",
 			 avg, sc->cqm_thold - (int)sc->cqm_hyst,
 			 sc->cqm_thold, sc->cqm_hyst);
-		ieee80211_cqm_rssi_notify(sc->vif,
+		ieee80211_cqm_rssi_notify(vif,
 					  NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW,
 					  avg, GFP_ATOMIC);
 	} else if (sc->cqm_last_event <= 0 &&
@@ -2665,10 +2711,11 @@ static void sv6160_cqm_sample(struct sv6160_softc *sc,
 			 "CQM: RSSI %d dBm above %d dBm (thold %d + hyst %u) -> HIGH\n",
 			 avg, sc->cqm_thold + (int)sc->cqm_hyst,
 			 sc->cqm_thold, sc->cqm_hyst);
-		ieee80211_cqm_rssi_notify(sc->vif,
+		ieee80211_cqm_rssi_notify(vif,
 					  NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH,
 					  avg, GFP_ATOMIC);
 	}
+	rcu_read_unlock();
 }
 
 /*
@@ -2885,7 +2932,7 @@ void sv6160_rpu_rx_frame(struct sv6160_softc *sc, struct sk_buff *skb)
 	sv6160_mark_active(sc);
 
 	wh = (struct ieee80211_hdr *)skb->data;
-	{
+	if (skb->len >= offsetof(struct ieee80211_hdr, addr3) + ETH_ALEN) {
 		__le16 fc = wh->frame_control;
 		bool is_bcn = ieee80211_is_beacon(fc);
 		bool is_auth = ieee80211_is_auth(fc);
@@ -2913,7 +2960,7 @@ void sv6160_rpu_rx_frame(struct sv6160_softc *sc, struct sk_buff *skb)
 		return;
 	}
 	/* Must run before ieee80211_rx_irqsafe(), which consumes the skb. */
-	sv6160_cqm_sample(sc, wh, rx_status->signal);
+	sv6160_cqm_sample(sc, wh, skb->len, rx_status->signal);
 	ieee80211_rx_irqsafe(sc->hw, skb);
 }
 
@@ -2993,12 +3040,12 @@ void sv6160_rpu_process_rx_batch(struct sv6160_softc *sc, struct sk_buff *skb)
 		dev_dbg(sc->dev, "RX_SERIAS[%d]: id=%u len=%u\n",
 			 i, le32_to_cpu(hdr->id), pkt_len);
 		/* Clone this sub-event into its own skb */
-		sub_skb = dev_alloc_skb(pkt_len);
+		sub_skb = __dev_alloc_skb(pkt_len, GFP_KERNEL);
 		if (!sub_skb)
 			break;
 
 		skb_put_data(sub_skb, ptr, pkt_len);
-		sv6160_rpu_process_event(sc, sub_skb);
+		sv6160_rpu_process_event(sc, sub_skb, true);
 
 		offset += pkt_len;
 		ptr += pkt_len;
@@ -3286,8 +3333,10 @@ out:
 	dev_kfree_skb(skb);
 }
 
-void sv6160_rpu_process_event(struct sv6160_softc *sc, struct sk_buff *skb)
+void sv6160_rpu_process_event(struct sv6160_softc *sc, struct sk_buff *skb,
+			      bool in_batch)
 {
+	struct ieee80211_vif *vif;
 	struct rpu_msg_hdr *hdr = (struct rpu_msg_hdr *)skb->data;
 	u32 event;
 
@@ -3337,34 +3386,13 @@ void sv6160_rpu_process_event(struct sv6160_softc *sc, struct sk_buff *skb)
 
 	case RPU_EVENT_SCAN_COMPLETE:
 		dev_info(sc->dev, "RPU: scan complete\n");
-		cancel_delayed_work(&sc->scan_timeout);
-		cancel_delayed_work(&sc->scan_poll);
-		cancel_delayed_work(&sc->scan_work);
-		sc->scan_in_progress = false;
-		if (sc->scan_request) {
-			struct cfg80211_scan_info info = {
-				.aborted = false,
-			};
-
-			ieee80211_scan_completed(sc->hw, &info);
-			sc->scan_request = NULL;
-		}
+		sv6160_scan_finish(sc, false, false);
 		dev_kfree_skb(skb);
 		break;
 
 	case RPU_EVENT_SCAN_ABORT_COMPLETE:
 		dev_info(sc->dev, "RPU: scan abort complete\n");
-		cancel_delayed_work(&sc->scan_timeout);
-		cancel_delayed_work(&sc->scan_poll);
-		cancel_delayed_work(&sc->scan_work);
-		sc->scan_in_progress = false;
-		if (sc->scan_request) {
-			struct cfg80211_scan_info info = {
-				.aborted = true,
-			};
-			ieee80211_scan_completed(sc->hw, &info);
-			sc->scan_request = NULL;
-		}
+		sv6160_scan_finish(sc, true, false);
 		dev_kfree_skb(skb);
 		break;
 
@@ -3375,6 +3403,12 @@ void sv6160_rpu_process_event(struct sv6160_softc *sc, struct sk_buff *skb)
 		break;
 
 	case RPU_EVENT_RX_SERIAS:
+		if (in_batch) {
+			dev_warn_ratelimited(sc->dev,
+					     "RX_SERIAS: nested batch rejected\n");
+			dev_kfree_skb(skb);
+			break;
+		}
 		if (skb->len > 28) {
 			/* Non-bare RX_SERIAS — could be WiFi frame or batch.
 			 * Check for batch magic; if absent, try as single RX.
@@ -3524,16 +3558,19 @@ void sv6160_rpu_process_event(struct sv6160_softc *sc, struct sk_buff *skb)
 
 	case RPU_EVENT_DISCONNECTED:
 		dev_info(sc->dev, "RPU: disconnected\n");
-		if (sc->vif) {
+		rcu_read_lock();
+		vif = rcu_dereference(sc->vif);
+		if (vif) {
 			wiphy_info(sc->hw->wiphy,
 				   "disconnect event, vif type=%d addr=%pM\n",
-				   sc->vif->type, sc->vif->addr);
+				   vif->type, vif->addr);
 			/* STA-only API: it writes sdata->u.mgd, which is a union
 			 * with the AP/IBSS state. */
-			if (sc->vif->type == NL80211_IFTYPE_STATION ||
-			    sc->vif->type == NL80211_IFTYPE_P2P_CLIENT)
-				ieee80211_connection_loss(sc->vif);
+			if (vif->type == NL80211_IFTYPE_STATION ||
+			    vif->type == NL80211_IFTYPE_P2P_CLIENT)
+				ieee80211_connection_loss(vif);
 		}
+		rcu_read_unlock();
 		dev_kfree_skb(skb);
 		break;
 
@@ -3723,12 +3760,54 @@ out_fw:
  *   - Clear+notify only after draining (gamely pattern)
  * =================================================================== */
 
+/* The chain pointer carried by an RX aggregate header: for an ordinary packet
+ * it is the upper 16 bits of the length field; for an RX_SERIAS batch it is
+ * carried by the LAST sub-packet (or zero if the batch is truncated).  Works
+ * directly on the persistent rx_buf so the drain can still keep the chain and
+ * doorbell synchronized if allocating a delivery skb fails. */
+static u16 sv6160_rx_next_len(const u8 *buf, size_t len)
+{
+	const struct rpu_msg_hdr *hdr = (const struct rpu_msg_hdr *)buf;
+	const struct sv6160_rx_batch_hdr *batch;
+	u32 raw_len, pkt_count, offset;
+	int i;
+	u16 next = 0;
+
+	if (len < sizeof(*hdr))
+		return 0;
+	raw_len = le32_to_cpu(hdr->length);
+	if ((le32_to_cpu(hdr->id) & 0xffff) != RPU_EVENT_RX_SERIAS)
+		return raw_len >> 16;
+	batch = (const struct sv6160_rx_batch_hdr *)buf;
+	if (len < sizeof(*batch) ||
+	    get_unaligned_le32(batch->hdr.hal_data) != RX_SERIAS_MAGIC)
+		return raw_len >> 16;
+	pkt_count = le32_to_cpu(batch->pkt_count);
+	if (!pkt_count || pkt_count > SV6160_MAX_AGG_PACKETS)
+		return 0;
+	offset = ALIGN(sizeof(*batch), 4);
+	for (i = 0; i < pkt_count; i++) {
+		const struct rpu_msg_hdr *sub;
+		u16 sub_len;
+
+		if (offset >= len)
+			return 0;
+		sub_len = le16_to_cpu(batch->pkt_len[i]);
+		if (sub_len < sizeof(*sub) || offset + sub_len > len)
+			return 0;
+		sub = (const struct rpu_msg_hdr *)(buf + offset);
+		next = le32_to_cpu(sub->length) >> 16;
+		offset += sub_len;
+	}
+	return next;
+}
+
 /* Drain one host-wake assertion.  Called from BOTH the threaded OOB host-wake
  * IRQ (vendor model — low-latency, kernel-managed IRQF_ONESHOT masking) and the
  * workqueue (SDIO in-band path / init trigger).  Serialized by sc->lock. */
 void sv6160_rx_drain(struct sv6160_softc *sc)
 {
-	struct sk_buff *skb = NULL;
+	struct sk_buff *skb;
 	struct rpu_msg_hdr *hdr;
 	u16 pkt_len;
 	u8 lo, hi;
@@ -3736,23 +3815,24 @@ void sv6160_rx_drain(struct sv6160_softc *sc)
 	/* True only once a read has walked the chain to its end.  Gates the
 	 * notify doorbell -- see clear_and_done. */
 	bool chain_done = false;
-	bool acked = true;
 	ktime_t t_enter, t_locked;
 
 	/* Only read when the host-wake IRQ (or an explicit init trigger) has
-	 * signalled data availability — never speculatively. */
-	if (!sc->gpio_irq_pending) {
+	 * signalled data availability — never speculatively.  Re-check and
+	 * consume the flag under sc->lock so two concurrent drain callers can
+	 * never both proceed on one wake; notifications that arrive while a
+	 * drain is running set the flag again and are preserved. */
+	if (!atomic_read(&sc->gpio_irq_pending)) {
 		dev_dbg(sc->dev, "rx_drain: no GPIO pending — skip\n");
 		return;
 	}
 
-	/* Hold sc->lock across the whole drain so a command/TX CMD53 write
-	 * cannot collide with these reads on the bus (the -EBUSY under load).
-	 * write_data()/send_cmd() reached from within this drain skip the
-	 * lock (sv6160_lock sees lock_owner == current) so there is no
-	 * recursion, from either entry. */
 	t_enter = ktime_get();
 	mutex_lock(&sc->lock);
+	if (!atomic_xchg(&sc->gpio_irq_pending, 0)) {
+		mutex_unlock(&sc->lock);
+		return;
+	}
 	WRITE_ONCE(sc->lock_owner, current);
 	sdio_claim_host(sc->func);
 	t_locked = ktime_get();
@@ -3908,69 +3988,37 @@ void sv6160_rx_drain(struct sv6160_softc *sc)
 					le32_to_cpu(((struct rpu_msg_hdr *)
 						     sc->rx_buf)->id) : 0xffff);
 
+			hdr = (struct rpu_msg_hdr *)rxbuf;
+			raw_len = le32_to_cpu(hdr->length);
+			rx_next_len = sv6160_rx_next_len(rxbuf, pkt_len);
+			id_dbg = le32_to_cpu(hdr->id) & 0xffff;
+			skb_len_dbg = pkt_len;
+			is_serias = id_dbg == RPU_EVENT_RX_SERIAS;
+
 			/* Copy into a right-sized skb for delivery.  We are in a
 			 * threaded IRQ or a work item -- both sleepable, and this
 			 * path already usleep_range()s and takes a mutex -- so
 			 * this can reclaim instead of failing under pressure. */
 			skb = __dev_alloc_skb(pkt_len, GFP_KERNEL);
 			if (!skb) {
+				/* The CMD53 read already consumed this packet from
+				 * the SDIO FIFO.  Drop it, but keep walking the
+				 * chain with the next length we extracted from
+				 * rx_buf so clear+notify stays synchronized; a
+				 * re-read of a drained FIFO wedges the host. */
 				sc->rxs_nomem++;
-				/* Consumed nothing, so say nothing: ringing the
-				 * doorbell here would strand the rest of the
-				 * chain in the firmware for ever.  The vendor
-				 * takes the same exit (recv_exit rings neither
-				 * clear nor notify). */
-				goto done_no_ack;
 			}
-			skb_put_data(skb, sc->rx_buf, pkt_len);
 
-			hdr = (struct rpu_msg_hdr *)skb->data;
-			raw_len = le32_to_cpu(hdr->length);
-			rx_next_len = raw_len >> 16;
-
-			/* An RX_SERIAS batch is SELF-CONTAINED: the upper 16
-			 * bits of its header are the length of its own FIRST
-			 * SUB-PACKET, not another packet waiting on the bus.
-			 * Caught by dumping every link of a chain:
-			 *
-			 *   chain=0  id=17  length=0x00b0001c  this 28, next 176
-			 *   chain=1  id=30  length=0x001c0000  the 176B batch
-			 *            RX_SERIAS: 4 packets, [0] len=28 ...
-			 *   chain=2  read 28 -> -110, bus wedged
-			 *
-			 * 0x1c is exactly RX_SERIAS[0]'s length, and those
-			 * bytes had already been delivered inside the batch.
-			 * Following it asks the firmware for a packet that was
-			 * never there, and the read timeout takes the DW MMC
-			 * controller down with it -- which is what ended every
-			 * association a second or two after it succeeded. */
-			/* An RX_SERIAS batch header's upper 16 bits are its own
-			 * first sub-packet's length, not a chain pointer --
-			 * following it reads data that was never there and the
-			 * -110 takes the DW MMC controller with it.  The real
-			 * chain pointer is the one carried by the batch's LAST
-			 * sub-packet, which sv6160_rpu_process_rx_batch()
-			 * records in sc->serias_next_len; the vendor clears the
-			 * IRQ and rings notify only when that is zero
-			 * (hal_io.c rk915_serias_read).  We used to force it to
-			 * zero and clear+notify regardless, so a batch that
-			 * advertised a follower left it queued for ever -- the
-			 * firmware then stops asserting host-wake, which is
-			 * exactly what was seen: the DHCP OFFER arrived inside
-			 * a batch and not one interrupt, TX_DONE or frame ever
-			 * followed it. */
-			is_serias = le32_to_cpu(hdr->id) == RPU_EVENT_RX_SERIAS;
-			hdr->length = cpu_to_le32(raw_len & 0x0000FFFF);
-
-			id_dbg = le32_to_cpu(hdr->id);
-			skb_len_dbg = skb->len;
-			sv6160_rpu_process_event(sc, skb);   /* consumes skb */
-			sc->rxs_pkts++;
+			if (skb) {
+				skb_put_data(skb, rxbuf, pkt_len);
+				hdr = (struct rpu_msg_hdr *)skb->data;
+				hdr->length = cpu_to_le32(raw_len & 0x0000FFFF);
+				sv6160_rpu_process_event(sc, skb, false);
+				sc->rxs_pkts++;
+				sc->last_activity = jiffies;
+			}
 			if (chain)
 				sc->rxs_chained++;
-			if (is_serias)
-				rx_next_len = sc->serias_next_len;
-			sc->last_activity = jiffies;
 
 			if (sv6160_trace_on(sc) &&
 			    sc->rxs_trace_seq <= SV6160_TRACE_DRAINS)
@@ -4026,14 +4074,6 @@ void sv6160_rx_drain(struct sv6160_softc *sc)
 	}
 	goto clear_and_done;
 
-done_no_ack:
-	/* We read nothing, so we must not claim to have consumed anything.
-	 * Clear the interrupt so the level line does not storm, withhold the
-	 * doorbell (as the vendor's recv_exit does), and re-run the drain: the
-	 * data is still queued in the firmware and RECV_LEN still describes it. */
-	acked = false;
-	sv6160_trigger_rx(sc);
-
 clear_and_done:
 	/* Vendor drain end (rk915_clear_irq + rk915_notify): clear the IRQ
 	 * (reg32=2), ring the notify doorbell (reg17=1), WRITE_COMP barrier.
@@ -4060,19 +4100,16 @@ clear_and_done:
 			 sc->gpio_irq_count);
 
 	sv6160_rawb_w(sc, SDIO_REG_INT_ADDR, SDIO_REG_INT_CLR_VAL, &err);
-	/* Ring the doorbell on every acked drain, not only on the last link of a
+	/* Ring the doorbell on every drain, not only on the last link of a
 	 * chain.  Gating it on chain_done was MEASURED to break TX: the firmware
 	 * stopped returning TX_DONE, an AC's 2-deep descriptor budget filled
 	 * permanently and TX died (A/B on identical runs: gated ping 0/4, ungated
 	 * 4/4 at 8.7 ms). */
-	if (acked)
-		sv6160_rawb_w(sc, SDIO_REG_NOTIFY_ADDR, 1, &err);
+	sv6160_rawb_w(sc, SDIO_REG_NOTIFY_ADDR, 1, &err);
 
 	sv6160_sdio_write_comp(sc->func);
-	/* A drain that consumed nothing (done_no_ack) re-armed itself through
-	 * sv6160_trigger_rx() above; keep its flag standing, or the rescheduled
-	 * drain returns at its gate and the aggregate is stranded. */
-	sc->gpio_irq_pending = !acked;
+	/* A notification arriving during this drain already set the atomic flag
+	 * again; leave it standing for the next drain instead of overwriting it. */
 
 	{
 		u32 lock_us = ktime_to_us(ktime_sub(t_locked, t_enter));
@@ -4207,10 +4244,18 @@ static inline bool sv6160_is_bufferable_mgmt(__le16 fc)
  */
 static void sv6160_ps_mark_tx(struct sv6160_softc *sc, struct sk_buff *skb)
 {
+	struct ieee80211_vif *vif;
 	struct ieee80211_hdr *hdr;
 
-	if (!sc->ps_doze || !sc->vif || sc->vif->type == NL80211_IFTYPE_AP)
+	if (!sc->ps_doze)
 		return;
+	rcu_read_lock();
+	vif = rcu_dereference(sc->vif);
+	if (!vif || vif->type == NL80211_IFTYPE_AP) {
+		rcu_read_unlock();
+		return;
+	}
+	rcu_read_unlock();
 	if (skb->len < sizeof(hdr->frame_control))
 		return;
 
@@ -4240,12 +4285,17 @@ static inline void sv6160_mark_active(struct sv6160_softc *sc)
 static void sv6160_bcn_timer_fn(struct timer_list *t)
 {
 	struct sv6160_softc *sc = timer_container_of(sc, t, bcn_timer);
+	struct ieee80211_vif *vif;
 	struct sk_buff *skb, *bc_skb;
 
-	if (!sc->beacon_enabled || !sc->vif)
+	rcu_read_lock();
+	vif = rcu_dereference(sc->vif);
+	if (!sc->beacon_enabled || !vif) {
+		rcu_read_unlock();
 		return;
+	}
 
-	skb = ieee80211_beacon_get(sc->hw, sc->vif, 0);
+	skb = ieee80211_beacon_get(sc->hw, vif, 0);
 	if (!skb)
 		goto resched;
 
@@ -4255,16 +4305,17 @@ static void sv6160_bcn_timer_fn(struct timer_list *t)
 	schedule_work(&sc->tx_work);
 
 	/* Drain buffered broadcast/multicast after beacon (DTIM) */
-	while ((bc_skb = ieee80211_get_buffered_bc(sc->hw, sc->vif)) != NULL) {
+	while ((bc_skb = ieee80211_get_buffered_bc(sc->hw, vif)) != NULL) {
 		/* buffered-bc path: worker takes a pooled descriptor id */
 		skb_queue_tail(&sc->tx_queue, bc_skb);
 	}
 	schedule_work(&sc->tx_work);
 
 resched:
-	if (sc->beacon_enabled && sc->vif)
+	if (sc->beacon_enabled && rcu_access_pointer(sc->vif))
 		mod_timer(&sc->bcn_timer,
 			  jiffies + msecs_to_jiffies(sc->beacon_int - 10));
+	rcu_read_unlock();
 }
 
 static void sv6160_beacon_start(struct sv6160_softc *sc, u16 interval)
@@ -4415,18 +4466,31 @@ static int sv6160_fw_bringup(struct sv6160_softc *sc, u32 init_channel)
 			sc->is_started = true;
 			sc->last_activity = jiffies;
 
-			if (sc->vif) {
+			{
+				struct ieee80211_vif *vif;
+				u8 vif_addr[ETH_ALEN];
+				bool has_vif = false;
 				int vif_mode = VIF_MODE_STA;
 
-				if (sc->vif->type == NL80211_IFTYPE_AP)
-					vif_mode = VIF_MODE_AP;
-				else if (sc->vif->type == NL80211_IFTYPE_ADHOC)
-					vif_mode = VIF_MODE_IBSS;
+				rcu_read_lock();
+				vif = rcu_dereference(sc->vif);
+				if (vif) {
+					has_vif = true;
+					ether_addr_copy(vif_addr, vif->addr);
+					if (vif->type == NL80211_IFTYPE_AP)
+						vif_mode = VIF_MODE_AP;
+					else if (vif->type == NL80211_IFTYPE_ADHOC)
+						vif_mode = VIF_MODE_IBSS;
+				}
+				rcu_read_unlock();
 
-				ret = sv6160_rpu_add_vif(sc, sc->vif->addr, vif_mode);
+				if (!has_vif)
+					goto skip_deferred_vif;
+
+				ret = sv6160_rpu_add_vif(sc, vif_addr, vif_mode);
 				dev_info(sc->dev,
 					 "VIF add (deferred): mode=%d addr=%pM ret=%d gpio_irq_count=%u\n",
-					 vif_mode, sc->vif->addr, ret, sc->gpio_irq_count);
+					 vif_mode, vif_addr, ret, sc->gpio_irq_count);
 
 				/* Program default EDCA/TXQ params for the 4 ACs BEFORE
 				 * CHANNEL — the vendor SDIO trace shows TXQ_PARAMS(0x1a)
@@ -4447,6 +4511,7 @@ static int sv6160_fw_bringup(struct sv6160_softc *sc, u32 init_channel)
 				 * already commits its default channel at boot; let the
 				 * FIRST CHANNEL command be the connect one (.config). */
 			}
+skip_deferred_vif:
 
 			/* Give a late/spurious host-wake time to fire and be
 			 * serviced (rx_drain sets sdio_wedged on its -110). */
@@ -4522,13 +4587,18 @@ static void sv6160_mac_stop(struct ieee80211_hw *hw, bool suspend)
 
 	sc->is_started = false;
 	sc->is_rpu_ready = false;
+	sc->beacon_enabled = false;
 	timer_delete_sync(&sc->bcn_timer);
 	cancel_delayed_work_sync(&sc->scan_timeout);
 	cancel_delayed_work_sync(&sc->scan_poll);
 	cancel_delayed_work_sync(&sc->scan_work);
+	spin_lock_irq(&sc->scan_lock);
+	sc->scan_request = NULL;
 	sc->scan_in_progress = false;
+	spin_unlock_irq(&sc->scan_lock);
 	sc->operating = false;
 	sc->assoc = false;
+	cancel_work_sync(&sc->recover_work);
 	cancel_delayed_work_sync(&sc->roc_timeout);
 	cancel_delayed_work_sync(&sc->tx_resync);
 	cancel_delayed_work_sync(&sc->tx_rx_poll);
@@ -4576,7 +4646,8 @@ static int sv6160_mac_add_interface(struct ieee80211_hw *hw,
 	 * 0), .stop has already cleared operating/assoc, and the firmware was
 	 * reset and re-uploaded, so the VIF_CTRL below is exactly the
 	 * reprogramming the fresh firmware needs. */
-	if (sc->vif && sc->vif != vif)
+	if (rcu_access_pointer(sc->vif) &&
+	    rcu_access_pointer(sc->vif) != vif)
 		return -EBUSY;
 
 	switch (vif->type) {
@@ -4598,7 +4669,7 @@ static int sv6160_mac_add_interface(struct ieee80211_hw *hw,
 		return -EOPNOTSUPP;
 	}
 
-	sc->vif = vif;
+	rcu_assign_pointer(sc->vif, vif);
 	/* Snapshot the address while the VIF is guaranteed alive. */
 	memcpy(sc->vif_addr, vif->addr, ETH_ALEN);
 
@@ -4694,11 +4765,18 @@ static void sv6160_mac_remove_interface(struct ieee80211_hw *hw,
 {
 	struct sv6160_softc *sc = hw->priv;
 
+	/* Stop the beacon timer before dropping the VIF pointer so no timer
+	 * callback can keep using it after mac80211 frees the VIF. */
+	sc->beacon_enabled = false;
+	timer_delete_sync(&sc->bcn_timer);
+
 	if (sc->is_rpu_ready)
 		sv6160_rpu_remove_vif(sc);
 
 	sc->operating = false;
-	sc->vif = NULL;
+	sc->assoc = false;
+	rcu_assign_pointer(sc->vif, NULL);
+	synchronize_rcu();
 }
 
 static int sv6160_mac_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
@@ -4856,8 +4934,7 @@ static void sv6160_mac_configure_filter(struct ieee80211_hw *hw,
 			cmd.changed_bitmap = cpu_to_le32(VIF_CFG_RCV_BCN_MODE_CHANGED);
 			cmd.bcn_mode = cpu_to_le32(mode);
 			cmd.if_index = cpu_to_le32(sc->vif_index);
-			if (sc->vif)
-				memcpy(cmd.vif_addr, sc->vif->addr, 6);
+			memcpy(cmd.vif_addr, sc->vif_addr, 6);
 
 			sv6160_rpu_send_cmd(sc, &cmd, sizeof(cmd), RPU_CMD_VIF_CFG);
 			sc->bcn_rcv_mode = mode;
@@ -5544,11 +5621,17 @@ static void sv6160_tx_resync_fn(struct work_struct *work)
  * the same firmware queue, and the same protected-ness, since `encrypt` is a
  * descriptor-wide flag. */
 static bool sv6160_tx_can_batch(struct sk_buff *first, struct sk_buff *next,
-				u32 fw_queue)
+				u32 fw_queue, unsigned int iv_len)
 {
-	struct ieee80211_hdr *a = (struct ieee80211_hdr *)first->data;
-	struct ieee80211_hdr *b = (struct ieee80211_hdr *)next->data;
+	struct ieee80211_qos_hdr *a, *b;
+	struct ieee80211_key_conf *ka, *kb;
 	struct ieee80211_tx_info *ib = IEEE80211_SKB_CB(next);
+	unsigned int ahdrlen, bhdrlen;
+
+	if (first->len < sizeof(*a) || next->len < sizeof(*b))
+		return false;
+	a = (struct ieee80211_qos_hdr *)first->data;
+	b = (struct ieee80211_qos_hdr *)next->data;
 
 	if (sv6160_tx_queue_map(skb_get_queue_mapping(next)) != fw_queue)
 		return false;
@@ -5559,6 +5642,25 @@ static bool sv6160_tx_can_batch(struct sk_buff *first, struct sk_buff *next,
 	if (ieee80211_has_protected(a->frame_control) !=
 	    ieee80211_has_protected(b->frame_control))
 		return false;
+	if ((le16_to_cpu(a->qos_ctrl) & IEEE80211_QOS_CTL_TID_MASK) !=
+	    (le16_to_cpu(b->qos_ctrl) & IEEE80211_QOS_CTL_TID_MASK))
+		return false;
+
+	/* One descriptor carries a single encrypt flag and IV length; never
+	 * mix a hardware-encrypted frame with a software-encrypted/plaintext
+	 * one or two different keys in the same batch. */
+	ka = IEEE80211_SKB_CB(first)->control.hw_key;
+	kb = IEEE80211_SKB_CB(next)->control.hw_key;
+	if (ka != kb && (ka || kb))
+		return false;
+	if (ka && ka->iv_len != iv_len)
+		return false;
+
+	ahdrlen = ieee80211_hdrlen(a->frame_control);
+	bhdrlen = ieee80211_hdrlen(b->frame_control);
+	if (first->len < ahdrlen + iv_len || next->len < bhdrlen + iv_len)
+		return false;
+
 	return ether_addr_equal(a->addr1, b->addr1) &&
 	       ether_addr_equal(a->addr2, b->addr2) &&
 	       ether_addr_equal(a->addr3, b->addr3);
@@ -5704,6 +5806,21 @@ static void sv6160_tx_worker(struct work_struct *work)
 			continue;
 		}
 
+		wh = (struct ieee80211_hdr *)skb->data;
+		frame_len = skb->len;
+		if (frame_len < sizeof(*wh)) {
+			ieee80211_free_txskb(sc->hw, skb);
+			continue;
+		}
+		hdrlen = ieee80211_hdrlen(wh->frame_control);
+		if (frame_len < hdrlen) {
+			dev_warn_ratelimited(sc->dev,
+					     "TX frame too short for header: %u < %d\n",
+					     frame_len, hdrlen);
+			ieee80211_free_txskb(sc->hw, skb);
+			continue;
+		}
+
 		/* Take a descriptor id from the firmware's pool.  Allocated
 		 * here rather than in .tx() because this is where the AC is
 		 * known, and because an empty pool must push back on mac80211
@@ -5767,15 +5884,13 @@ static void sv6160_tx_worker(struct work_struct *work)
 			}
 		}
 
-		wh = (struct ieee80211_hdr *)skb->data;
-		frame_len = skb->len;
-		hdrlen = ieee80211_hdrlen(wh->frame_control);
-
 		/* Build combined TX buffer: 512-byte header + frame data.
 		 * Gamely BSP sends both in a single scatter-gather SDIO
 		 * write. The firmware expects frame data immediately
-		 * after the cmd_tx_ctrl in the same SDIO transaction. */
-		memset(tx_buf, 0, SV6160_TX_CMD_SIZE);
+		 * after the cmd_tx_ctrl in the same SDIO transaction.  Zero
+		 * the aligned descriptor size too: 584 bytes are transmitted,
+		 * not just the 581-byte struct. */
+		memset(tx_buf, 0, ALIGN(SV6160_TX_CMD_SIZE, 4));
 		tx_cmd = (struct sv6160_cmd_tx_ctrl *)tx_buf;
 
 		/* Map the frame's mac80211 AC to the firmware's queue numbering.
@@ -5829,7 +5944,8 @@ static void sv6160_tx_worker(struct work_struct *work)
 		 * without one it has already encrypted them in software, so the
 		 * hardcoded iv_len = 8 that used to sit here would have had the
 		 * firmware encrypt an already-encrypted frame. */
-		if (iv_len > SV6160_CRYPTO_PARAMS_SIZE - SV6160_CRYPTO_IV_OFFSET)
+		if (iv_len > SV6160_CRYPTO_PARAMS_SIZE - SV6160_CRYPTO_IV_OFFSET ||
+		    (iv_len && frame_len < hdrlen + iv_len))
 			iv_len = 0;
 		if (iv_len)
 			tx_cmd->encrypt = SV6160_ENCRYPT_ENABLE;
@@ -5842,6 +5958,8 @@ static void sv6160_tx_worker(struct work_struct *work)
 		copy_len = hdrlen + iv_len;
 		if (copy_len > SV6160_MAC_HDR_SIZE)
 			copy_len = SV6160_MAC_HDR_SIZE;
+		if (copy_len > frame_len)
+			copy_len = frame_len;
 		memcpy(tx_cmd->config_mac_header, skb->data, copy_len);
 		tx_cmd->config_mac_hdr_len = cpu_to_le32(copy_len);
 
@@ -5896,7 +6014,7 @@ static void sv6160_tx_worker(struct work_struct *work)
 				 * __skb_unlink: .tx() appends from another CPU
 				 * under the queue lock, and the unlocked unlink
 				 * would race it. */
-				if (!sv6160_tx_can_batch(skb, nx, fw_queue)) {
+				if (!sv6160_tx_can_batch(skb, nx, fw_queue, iv_len)) {
 					skb_queue_head(&sc->tx_queue, nx);
 					break;
 				}
@@ -6136,14 +6254,10 @@ static void sv6160_scan_work_fn(struct work_struct *work)
 
 	if (ch_idx >= sreq->n_channels) {
 		/* All channels scanned — complete */
-		struct cfg80211_scan_info info = { .aborted = false };
-
 		dev_info(sc->dev, "scan complete: swept %d channels\n",
 			 sreq->n_channels);
-		cancel_delayed_work(&sc->scan_timeout);
-		ieee80211_scan_completed(sc->hw, &info);
-		sc->scan_request = NULL;
-		sc->scan_in_progress = false;		return;
+		sv6160_scan_finish(sc, false, false);
+		return;
 	}
 
 	if (sc->scan_ch_idx % 2 == 0) {
@@ -6216,17 +6330,15 @@ static void sv6160_scan_timeout_fn(struct work_struct *work)
 {
 	struct sv6160_softc *sc = container_of(work, struct sv6160_softc,
 					       scan_timeout.work);
+	bool active;
 
-	if (sc->scan_request) {
-		struct cfg80211_scan_info info = { .aborted = true };
+	spin_lock_irq(&sc->scan_lock);
+	active = sc->scan_request != NULL;
+	spin_unlock_irq(&sc->scan_lock);
 
+	if (active) {
 		dev_warn(sc->dev, "scan timeout at ch %d\n", sc->scan_ch_idx);
-		cancel_delayed_work(&sc->scan_poll);
-		cancel_delayed_work(&sc->scan_work);
-		sc->scan_in_progress = false;
-
-		ieee80211_scan_completed(sc->hw, &info);
-		sc->scan_request = NULL;
+		sv6160_scan_finish(sc, true, false);
 	}
 }
 
@@ -6242,19 +6354,13 @@ static int sv6160_mac_hw_scan(struct ieee80211_hw *hw,
 	if (sc->scan_in_progress) {
 		/* Previous scan still in-flight — abort it cleanly so
 		 * mac80211's scan FSM doesn't get stuck. */
-		struct cfg80211_scan_info info = { .aborted = true };
-
-		cancel_delayed_work_sync(&sc->scan_poll);
-		cancel_delayed_work_sync(&sc->scan_work);
-		cancel_delayed_work_sync(&sc->scan_timeout);
-		if (sc->scan_request)
-			ieee80211_scan_completed(sc->hw, &info);
-		sc->scan_request = NULL;
-		sc->scan_in_progress = false;
+		sv6160_scan_finish(sc, true, true);
 	}
 
+	spin_lock_irq(&sc->scan_lock);
 	sc->scan_request = req;
 	sc->scan_in_progress = true;
+	spin_unlock_irq(&sc->scan_lock);
 	sc->scan_ch_idx = 0;
 
 	/* A real off-channel scan de-commits the RF and clears the LMAC PLL
@@ -6327,15 +6433,8 @@ static void sv6160_mac_cancel_hw_scan(struct ieee80211_hw *hw,
 {
 	struct sv6160_softc *sc = hw->priv;
 
-	cancel_delayed_work_sync(&sc->scan_timeout);
-	cancel_delayed_work_sync(&sc->scan_poll);
-	cancel_delayed_work_sync(&sc->scan_work);
-	if (sc->scan_request) {
-		struct cfg80211_scan_info info = { .aborted = true };
-		ieee80211_scan_completed(sc->hw, &info);
-		sc->scan_request = NULL;
-	}
-	sc->scan_in_progress = false;}
+	sv6160_scan_finish(sc, true, true);
+}
 
 static int sv6160_mac_conf_tx(struct ieee80211_hw *hw,
 			      struct ieee80211_vif *vif,
@@ -6357,8 +6456,7 @@ static int sv6160_mac_conf_tx(struct ieee80211_hw *hw,
 	cmd.cwmax = cpu_to_le32(params->cw_max);
 	cmd.uapsd = cpu_to_le32(params->uapsd);
 	cmd.if_index = cpu_to_le32(sc->vif_index);
-	if (sc->vif)
-		memcpy(cmd.vif_addr, sc->vif->addr, 6);
+	memcpy(cmd.vif_addr, sc->vif_addr, 6);
 
 	/* RPU_CMD_TXQ_PARAMS (26) → firmware tier-2 LMAC processor (verified) */
 	return sv6160_rpu_send_cmd(sc, &cmd, sizeof(cmd), RPU_CMD_TXQ_PARAMS);
@@ -6661,22 +6759,10 @@ static void sv6160_mac_flush(struct ieee80211_hw *hw,
 		msleep(1);
 }
 
-static const struct ieee80211_iface_limit sv6160_if_limits[] = {
-	{ .max = 1, .types = BIT(NL80211_IFTYPE_STATION) },
-	{ .max = 1, .types = BIT(NL80211_IFTYPE_AP) |
-			      BIT(NL80211_IFTYPE_P2P_CLIENT) |
-			      BIT(NL80211_IFTYPE_P2P_GO) |
-			      BIT(NL80211_IFTYPE_ADHOC) },
-};
-
-static const struct ieee80211_iface_combination sv6160_if_comb[] = {
-	{
-		.limits = sv6160_if_limits,
-		.n_limits = ARRAY_SIZE(sv6160_if_limits),
-		.max_interfaces = 2,
-		.num_different_channels = 1,
-	},
-};
+/* This driver is single-VIF.  Do not advertise an iface_combinations table:
+ * cfg80211 requires a real combination to allow at least two interfaces, and
+ * mac80211 already permits the first interface without a table while rejecting
+ * any second one in sv6160_mac_add_interface(). */
 
 /* Report what we can actually measure about the channel, which on this part is
  * less than the name suggests.
@@ -7182,6 +7268,8 @@ int sv6160_core_init(struct sv6160_softc *sc)
 	init_completion(&sc->cmd_done);
 	spin_lock_init(&sc->cmd_gate_lock);
 	spin_lock_init(&sc->tx_token_lock);
+	spin_lock_init(&sc->scan_lock);
+	atomic_set(&sc->gpio_irq_pending, 0);
 	skb_queue_head_init(&sc->cmd_pending);
 	INIT_DELAYED_WORK(&sc->cmd_gate_work, sv6160_cmd_gate_work_fn);
 	INIT_DELAYED_WORK(&sc->fwpeek_work, sv6160_fwpeek_work_fn);
@@ -7208,7 +7296,7 @@ int sv6160_core_init(struct sv6160_softc *sc)
 	timer_setup(&sc->bcn_timer, sv6160_bcn_timer_fn, 0);
 	skb_queue_head_init(&sc->tx_queue);
 
-	sc->hw->wiphy->max_scan_ssids    = 4;
+	sc->hw->wiphy->max_scan_ssids    = SV6160_MAX_NUM_SSIDS;
 	sc->hw->wiphy->max_scan_ie_len   = 256;
 	sc->hw->wiphy->interface_modes   = BIT(NL80211_IFTYPE_STATION) |
 					   BIT(NL80211_IFTYPE_AP) |
@@ -7216,10 +7304,7 @@ int sv6160_core_init(struct sv6160_softc *sc)
 					   BIT(NL80211_IFTYPE_MONITOR) |
 					   BIT(NL80211_IFTYPE_P2P_CLIENT) |
 					   BIT(NL80211_IFTYPE_P2P_GO);
-	sc->hw->wiphy->max_scan_ssids    = 4;
 	sc->hw->wiphy->flags            |= WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
-	sc->hw->wiphy->iface_combinations  = sv6160_if_comb;
-	sc->hw->wiphy->n_iface_combinations = ARRAY_SIZE(sv6160_if_comb);
 	sc->hw->wiphy->max_remain_on_channel_duration = 10000;
 
 	ieee80211_hw_set(sc->hw, SIGNAL_DBM);
@@ -7287,7 +7372,7 @@ int sv6160_core_init(struct sv6160_softc *sc)
 	 * the flag is up: raise it here rather than in boot_firmware (before any of
 	 * it existed) or in probe after this returns (after mac80211 may already
 	 * have called .start, whose fw_reboot toggles the flag itself). */
-	sc->is_firmware_loaded = true;
+	WRITE_ONCE(sc->is_firmware_loaded, true);
 
 	ret = ieee80211_register_hw(sc->hw);
 	if (ret) {
@@ -7304,12 +7389,26 @@ int sv6160_core_init(struct sv6160_softc *sc)
 void sv6160_core_exit(struct sv6160_softc *sc)
 {
 	debugfs_remove_recursive(sc->debugfs_dir);
+	WRITE_ONCE(sc->is_firmware_loaded, false);
+	sc->bringup_active = true;   /* block any late recovery scheduling */
+	sc->beacon_enabled = false;
 	timer_delete_sync(&sc->bcn_timer);
+	cancel_work_sync(&sc->recover_work);
 	cancel_delayed_work_sync(&sc->roc_timeout);
+	cancel_delayed_work_sync(&sc->tx_resync);
+	cancel_delayed_work_sync(&sc->tx_rx_poll);
+	cancel_delayed_work_sync(&sc->scan_work);
+	cancel_delayed_work_sync(&sc->scan_poll);
+	cancel_delayed_work_sync(&sc->scan_timeout);
+	cancel_delayed_work_sync(&sc->cmd_gate_work);
+	cancel_delayed_work_sync(&sc->fwpeek_work);
 	cancel_delayed_work_sync(&sc->rx_poll);
 	cancel_work_sync(&sc->rx_work);
-	sc->bringup_active = true;   /* block any late recovery scheduling */
-	cancel_work_sync(&sc->recover_work);
+	cancel_work_sync(&sc->tx_work);
+	skb_queue_purge(&sc->tx_queue);
+	skb_queue_purge(&sc->cmd_pending);
+	sc->cmd_inflight = 0;
+	sv6160_tx_drop_all(sc);
 	ieee80211_unregister_hw(sc->hw);
 }
 
