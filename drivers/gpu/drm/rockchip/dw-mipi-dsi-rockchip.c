@@ -543,19 +543,20 @@ static void dw_mipi_dsi_phy_power_on(void *priv_data)
 	struct dw_mipi_dsi_rockchip *dsi = priv_data;
 	int ret;
 
-	ret = phy_set_mode(dsi->phy, PHY_MODE_MIPI_DPHY);
-	if (ret) {
-		DRM_DEV_ERROR(dsi->dev, "failed to set phy mode: %d\n", ret);
+	if (!dsi->phy)
 		return;
-	}
 
-	phy_configure(dsi->phy, &dsi->phy_opts);
-	phy_power_on(dsi->phy);
+	ret = phy_power_on(dsi->phy);
+	if (ret)
+		DRM_DEV_ERROR(dsi->dev, "failed to power on phy: %d\n", ret);
 }
 
 static void dw_mipi_dsi_phy_power_off(void *priv_data)
 {
 	struct dw_mipi_dsi_rockchip *dsi = priv_data;
+
+	if (!dsi->phy)
+		return;
 
 	phy_power_off(dsi->phy);
 }
@@ -587,6 +588,56 @@ dw_mipi_dsi_get_lane_mbps(void *priv_data, const struct drm_display_mode *mode,
 		return bpp;
 	}
 
+	/* for external phy only the mipi_dphy_config is necessary */
+	if (dsi->phy) {
+		unsigned long long pixel_clock;
+		int ret;
+
+		/*
+		 * Take a 10/9 overhead over the raw RGB bandwidth, matching
+		 * the Rockchip BSP. Derive the PHY pixel clock from the exact
+		 * mode clock so the DPHY PLL rate and DSI line timers agree.
+		 */
+		pixel_clock = (u64)mode->clock * 1000 * 10;
+		do_div(pixel_clock, 9);
+
+		phy_mipi_dphy_get_default_config(pixel_clock, bpp, lanes,
+						 &dsi->phy_opts.mipi_dphy);
+		if (dsi->phy_opts.mipi_dphy.hs_clk_rate >
+		    dsi->cdata->max_bit_rate_per_lane) {
+			DRM_DEV_ERROR(dsi->dev,
+				      "DPHY clock frequency is out of range\n");
+			return -EINVAL;
+		}
+
+		ret = phy_set_mode(dsi->phy, PHY_MODE_MIPI_DPHY);
+		if (ret) {
+			DRM_DEV_ERROR(dsi->dev, "failed to set phy mode: %d\n", ret);
+			return ret;
+		}
+
+		ret = phy_configure(dsi->phy, &dsi->phy_opts);
+		if (ret) {
+			DRM_DEV_ERROR(dsi->dev, "failed to configure phy: %d\n", ret);
+			return ret;
+		}
+
+		if (!dsi->phy_opts.mipi_dphy.hs_clk_rate ||
+		    dsi->phy_opts.mipi_dphy.hs_clk_rate >
+		    dsi->cdata->max_bit_rate_per_lane) {
+			DRM_DEV_ERROR(dsi->dev,
+				      "invalid DPHY clock frequency %lu\n",
+				      dsi->phy_opts.mipi_dphy.hs_clk_rate);
+			return -EINVAL;
+		}
+
+		dsi->lane_mbps = DIV_ROUND_UP(dsi->phy_opts.mipi_dphy.hs_clk_rate,
+					      USEC_PER_SEC);
+		*lane_mbps = dsi->lane_mbps;
+
+		return 0;
+	}
+
 	mpclk = DIV_ROUND_UP(mode->clock, MSEC_PER_SEC);
 	if (mpclk) {
 		/* take 1 / 0.8, since mbps must big than bandwidth of RGB */
@@ -596,17 +647,6 @@ dw_mipi_dsi_get_lane_mbps(void *priv_data, const struct drm_display_mode *mode,
 		else
 			DRM_DEV_ERROR(dsi->dev,
 				      "DPHY clock frequency is out of range\n");
-	}
-
-	/* for external phy only a the mipi_dphy_config is necessary */
-	if (dsi->phy) {
-		phy_mipi_dphy_get_default_config(mode->clock * 1000 * 10 / 8,
-						 bpp, lanes,
-						 &dsi->phy_opts.mipi_dphy);
-		dsi->lane_mbps = target_mbps;
-		*lane_mbps = dsi->lane_mbps;
-
-		return 0;
 	}
 
 	fin = clk_get_rate(dsi->pllref_clk);

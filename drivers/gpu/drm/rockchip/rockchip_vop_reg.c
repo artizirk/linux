@@ -180,7 +180,8 @@ static const struct vop_modeset rk3036_modeset = {
 };
 
 static const struct vop_output rk3036_output = {
-	.pin_pol = VOP_REG(RK3036_DSP_CTRL0, 0xf, 4),
+	.pin_pol = VOP_REG(RK3036_DSP_CTRL0, 0x7, 4),
+	.dclk_pol = VOP_REG(RK3036_DSP_CTRL0, 0x1, 7),
 };
 
 static const struct vop_common rk3036_common = {
@@ -190,6 +191,7 @@ static const struct vop_common rk3036_common = {
 	.dither_down_sel = VOP_REG(RK3036_DSP_CTRL0, 0x1, 27),
 	.dither_down_en = VOP_REG(RK3036_DSP_CTRL0, 0x1, 11),
 	.dither_down_mode = VOP_REG(RK3036_DSP_CTRL0, 0x1, 10),
+	.dither_up = VOP_REG(RK3036_DSP_CTRL0, 0x1, 9),
 	.cfg_done = VOP_REG_SYNC(RK3036_REG_CFG_DONE, 0x1, 0),
 };
 
@@ -201,6 +203,7 @@ static const struct vop_data rk3036_vop = {
 	.win = rk3036_vop_win_data,
 	.win_size = ARRAY_SIZE(rk3036_vop_win_data),
 	.max_output = { 1920, 1080 },
+	.feature = VOP_FEATURE_DITHER_UP,
 };
 
 static const struct vop_win_phy rk3126_win1_data = {
@@ -227,7 +230,8 @@ static const struct vop_win_data rk3126_vop_win_data[] = {
 };
 
 static const struct vop_output rk3126_output = {
-	.pin_pol = VOP_REG(RK3036_DSP_CTRL0, 0xf, 4),
+	.pin_pol = VOP_REG(RK3036_DSP_CTRL0, 0x7, 4),
+	.dclk_pol = VOP_REG(RK3036_DSP_CTRL0, 0x1, 7),
 	.hdmi_pin_pol = VOP_REG(RK3126_INT_SCALER, 0x7, 4),
 	.hdmi_en = VOP_REG(RK3036_AXI_BUS_CTRL, 0x1, 22),
 	.hdmi_dclk_pol = VOP_REG(RK3036_AXI_BUS_CTRL, 0x1, 23),
@@ -245,6 +249,7 @@ static const struct vop_data rk3126_vop = {
 	.win = rk3126_vop_win_data,
 	.win_size = ARRAY_SIZE(rk3126_vop_win_data),
 	.max_output = { 1920, 1080 },
+	.feature = VOP_FEATURE_DITHER_UP,
 };
 
 static const int px30_vop_intrs[] = {

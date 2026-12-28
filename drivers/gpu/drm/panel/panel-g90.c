@@ -171,6 +171,7 @@ static const struct drm_display_mode g90_panel_mode = {
 	.vsync_start	= 1024 + 24,
 	.vsync_end	= 1024 + 24 + 4,
 	.vtotal		= 1024 + 24 + 4 + 8,
+	.flags		= DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC,
 	.width_mm	= 153,
 	.height_mm	= 85,
 };

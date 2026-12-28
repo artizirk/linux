@@ -1422,6 +1422,8 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 		VOP_REG_SET(vop, output, hdmi_en, 1);
 		break;
 	case DRM_MODE_CONNECTOR_DSI:
+		if (VOP_HAS_REG(vop, output, dclk_pol))
+			VOP_REG_SET(vop, output, dclk_pol, 1);
 		VOP_REG_SET(vop, output, mipi_dclk_pol, 1);
 		VOP_REG_SET(vop, output, mipi_pin_pol, pin_pol);
 		VOP_REG_SET(vop, output, mipi_en, 1);
@@ -1457,6 +1459,10 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 	} else {
 		VOP_REG_SET(vop, common, dither_down_en, 0);
 	}
+
+	if ((vop->data->feature & VOP_FEATURE_DITHER_UP) &&
+	    VOP_HAS_REG(vop, common, dither_up))
+		VOP_REG_SET(vop, common, dither_up, 1);
 
 	VOP_REG_SET(vop, common, out_mode, s->output_mode);
 

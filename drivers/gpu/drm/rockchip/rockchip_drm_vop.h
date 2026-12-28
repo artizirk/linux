@@ -90,6 +90,7 @@ struct vop_modeset {
 
 struct vop_output {
 	struct vop_reg pin_pol;
+	struct vop_reg dclk_pol;
 	struct vop_reg dp_pin_pol;
 	struct vop_reg dp_dclk_pol;
 	struct vop_reg edp_pin_pol;
@@ -236,6 +237,7 @@ struct vop_data {
 
 #define VOP_FEATURE_OUTPUT_RGB10	BIT(0)
 #define VOP_FEATURE_INTERNAL_RGB	BIT(1)
+#define VOP_FEATURE_DITHER_UP		BIT(2)
 	u64 feature;
 };
 

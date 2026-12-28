@@ -254,6 +254,7 @@ struct dw_mipi_dsi {
 	u32 lanes;
 	u32 format;
 	unsigned long mode_flags;
+	bool video_mode;
 
 #ifdef CONFIG_DEBUG_FS
 	struct dentry *debugfs;
@@ -379,6 +380,7 @@ static void dw_mipi_message_config(struct dw_mipi_dsi *dsi,
 {
 	bool lpm = msg->flags & MIPI_DSI_MSG_USE_LPM;
 	u32 val = 0;
+	u32 ctrl;
 
 	/*
 	 * TODO dw drv improvements
@@ -402,6 +404,16 @@ static void dw_mipi_message_config(struct dw_mipi_dsi *dsi,
 	else
 		val &= ~ENABLE_LOW_POWER_CMD;
 	dsi_write(dsi, DSI_VID_MODE_CFG, val);
+
+	/* Only toggle the LP clock request while in command mode. */
+	if (!dsi->video_mode) {
+		ctrl = dsi_read(dsi, DSI_LPCLK_CTRL);
+		if (lpm)
+			ctrl &= ~PHY_TXREQUESTCLKHS;
+		else
+			ctrl |= PHY_TXREQUESTCLKHS;
+		dsi_write(dsi, DSI_LPCLK_CTRL, ctrl);
+	}
 }
 
 static int dw_mipi_dsi_gen_pkt_hdr_write(struct dw_mipi_dsi *dsi, u32 hdr_val)
@@ -625,26 +637,34 @@ static void dw_mipi_dsi_video_mode_config(struct dw_mipi_dsi *dsi)
 	}
 #endif /* CONFIG_DEBUG_FS */
 
+	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
+		val |= ENABLE_LOW_POWER_CMD;
+
 	dsi_write(dsi, DSI_VID_MODE_CFG, val);
 }
 
 static void dw_mipi_dsi_set_mode(struct dw_mipi_dsi *dsi,
 				 unsigned long mode_flags)
 {
+	bool video_mode = mode_flags & MIPI_DSI_MODE_VIDEO;
 	u32 val;
+
+	dsi->video_mode = video_mode;
 
 	dsi_write(dsi, DSI_PWR_UP, RESET);
 
-	if (mode_flags & MIPI_DSI_MODE_VIDEO) {
+	if (video_mode) {
 		dsi_write(dsi, DSI_MODE_CFG, ENABLE_VIDEO_MODE);
 		dw_mipi_dsi_video_mode_config(dsi);
+
+		val = PHY_TXREQUESTCLKHS;
+		if (dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
+			val |= AUTO_CLKLANE_CTRL;
 	} else {
 		dsi_write(dsi, DSI_MODE_CFG, ENABLE_CMD_MODE);
-	}
 
-	val = PHY_TXREQUESTCLKHS;
-	if (dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
-		val |= AUTO_CLKLANE_CTRL;
+		val = 0;
+	}
 	dsi_write(dsi, DSI_LPCLK_CTRL, val);
 
 	dsi_write(dsi, DSI_PWR_UP, POWERUP);
@@ -987,13 +1007,14 @@ static void dw_mipi_dsi_mode_set(struct dw_mipi_dsi *dsi,
 	int ret;
 	u32 lanes = dw_mipi_dsi_get_lanes(dsi);
 
-	clk_prepare_enable(dsi->pclk);
-
 	ret = phy_ops->get_lane_mbps(priv_data, adjusted_mode, dsi->mode_flags,
 				     lanes, dsi->format, &dsi->lane_mbps);
-	if (ret)
-		DRM_DEBUG_DRIVER("Phy get_lane_mbps() failed\n");
+	if (ret) {
+		DRM_DEV_ERROR(dsi->dev, "Phy get_lane_mbps() failed: %d\n", ret);
+		return;
+	}
 
+	clk_prepare_enable(dsi->pclk);
 	pm_runtime_get_sync(dsi->dev);
 	dw_mipi_dsi_init(dsi);
 	dw_mipi_dsi_dpi_config(dsi, adjusted_mode);
@@ -1014,15 +1035,15 @@ static void dw_mipi_dsi_mode_set(struct dw_mipi_dsi *dsi,
 	if (ret)
 		DRM_DEBUG_DRIVER("Phy init() failed\n");
 
+	if (phy_ops->power_on)
+		phy_ops->power_on(dsi->plat_data->priv_data);
+
 	dw_mipi_dsi_dphy_enable(dsi);
 
 	dw_mipi_dsi_wait_for_two_frames(adjusted_mode);
 
 	/* Switch to cmd mode for panel-bridge pre_enable & panel prepare */
 	dw_mipi_dsi_set_mode(dsi, 0);
-
-	if (phy_ops->power_on)
-		phy_ops->power_on(dsi->plat_data->priv_data);
 }
 
 static void dw_mipi_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,

@@ -350,6 +350,9 @@ static unsigned long inno_dsidphy_pll_calc_rate(struct inno_dsidphy *inno,
 	 * PLL_Output_Frequency: it is equal to DDR-Clock-Frequency * 2
 	 */
 	fref = prate / 2;
+	if (!fref)
+		return 0;
+
 	if (rate > 1000000000UL)
 		fout = 1000000000UL;
 	else
@@ -362,6 +365,9 @@ static unsigned long inno_dsidphy_pll_calc_rate(struct inno_dsidphy *inno,
 	for (_prediv = min_prediv; _prediv <= max_prediv; _prediv++) {
 		u64 tmp;
 		u32 delta;
+
+		if (!_prediv)
+			continue;
 
 		tmp = (u64)fout * _prediv;
 		do_div(tmp, fref);
@@ -403,7 +409,7 @@ static unsigned long inno_dsidphy_pll_calc_rate(struct inno_dsidphy *inno,
 	return best_freq;
 }
 
-static void inno_dsidphy_mipi_mode_enable(struct inno_dsidphy *inno)
+static int inno_dsidphy_mipi_mode_enable(struct inno_dsidphy *inno)
 {
 	struct phy_configure_opts_mipi_dphy *cfg = &inno->dphy_cfg;
 	const struct inno_mipi_dphy_timing *timings;
@@ -416,7 +422,8 @@ static void inno_dsidphy_mipi_mode_enable(struct inno_dsidphy *inno)
 
 	timings = inno->pdata->inno_mipi_dphy_timing_table;
 
-	inno_dsidphy_pll_calc_rate(inno, cfg->hs_clk_rate);
+	if (!inno_dsidphy_pll_calc_rate(inno, cfg->hs_clk_rate))
+		return -EINVAL;
 
 	/* Select MIPI mode */
 	phy_update_bits(inno, REGISTER_PART_LVDS, 0x03,
@@ -470,6 +477,8 @@ static void inno_dsidphy_mipi_mode_enable(struct inno_dsidphy *inno)
 			REG_DIG_RSTN_MASK, REG_DIG_RSTN_NORMAL);
 
 	txbyteclkhs = inno->pll.rate / 8;
+	if (!txbyteclkhs)
+		return -EINVAL;
 	t_txbyteclkhs = div_u64(PSEC_PER_SEC, txbyteclkhs);
 
 	esc_clk_div = DIV_ROUND_UP(txbyteclkhs, 20000000);
@@ -595,6 +604,8 @@ static void inno_dsidphy_mipi_mode_enable(struct inno_dsidphy *inno)
 
 	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x00,
 			LANE_EN_MASK, LANE_EN_CK | val);
+
+	return 0;
 }
 
 static void inno_dsidphy_lvds_mode_enable(struct inno_dsidphy *inno)
@@ -652,6 +663,7 @@ static void inno_dsidphy_lvds_mode_enable(struct inno_dsidphy *inno)
 static int inno_dsidphy_power_on(struct phy *phy)
 {
 	struct inno_dsidphy *inno = phy_get_drvdata(phy);
+	int ret;
 
 	clk_prepare_enable(inno->pclk_phy);
 	clk_prepare_enable(inno->ref_clk);
@@ -666,16 +678,17 @@ static int inno_dsidphy_power_on(struct phy *phy)
 
 	switch (inno->mode) {
 	case PHY_MODE_MIPI_DPHY:
-		inno_dsidphy_mipi_mode_enable(inno);
+		ret = inno_dsidphy_mipi_mode_enable(inno);
 		break;
 	case PHY_MODE_LVDS:
 		inno_dsidphy_lvds_mode_enable(inno);
+		ret = 0;
 		break;
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
 	}
 
-	return 0;
+	return ret;
 }
 
 static int inno_dsidphy_power_off(struct phy *phy)
@@ -736,7 +749,12 @@ static int inno_dsidphy_configure(struct phy *phy,
 	if (ret)
 		return ret;
 
+	if (!inno_dsidphy_pll_calc_rate(inno, opts->mipi_dphy.hs_clk_rate))
+		return -EINVAL;
+
 	memcpy(&inno->dphy_cfg, &opts->mipi_dphy, sizeof(inno->dphy_cfg));
+	inno->dphy_cfg.hs_clk_rate = inno->pll.rate;
+	opts->mipi_dphy.hs_clk_rate = inno->pll.rate;
 
 	return 0;
 }
