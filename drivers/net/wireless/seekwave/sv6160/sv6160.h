@@ -888,6 +888,7 @@ struct sv6160_softc {
 	bool                     is_firmware_loaded;
 	bool                     is_started;
 	bool                     is_rpu_ready;
+	bool                     shutting_down;     /* remove/exit in progress */
 	bool                     recovering;        /* restart_hw recovery in flight */
 	bool                     bringup_active;    /* mac_start retry loop running (owns recovery) */
 	struct work_struct       recover_work;      /* runtime SDIO-wedge recovery */
@@ -907,11 +908,6 @@ struct sv6160_softc {
 	 * id".  A free-running counter therefore faults the firmware the moment
 	 * it passes the end of the table, which is why TX completions stopped
 	 * after ~11 frames.  Mirrors rk915 get_token()/free_token(). */
-	/* Chain pointer carried by the LAST sub-packet of an RX_SERIAS batch.
-	 * The vendor clears the IRQ and rings the notify doorbell only when this
-	 * is zero; a non-zero value means more data is queued and must be read
-	 * first (hal_io.c rk915_serias_read, "End of the continuous rx 1"). */
-	u32                      serias_next_len;
 	/* RX pipeline accounting (debugfs "rx_stats").  Bulk throughput sits at
 	 * a few KB/s while ping is fine, so what matters is how often the
 	 * firmware wakes us and how much each wake actually yields. */
@@ -1229,7 +1225,6 @@ struct sv6160_softc {
 	bool                     operating;    /* a BSSID is programmed (connecting/associated) — hold the operating channel, don't sweep off it */
 	bool                     assoc;        /* association completed (STA_CONN sent) */
 	int                      scan_ch_idx;  /* current channel in sweep */
-	struct delayed_work      scan_work;    /* channel-sweep scan worker */
 	struct delayed_work      scan_timeout;
 	struct delayed_work      scan_poll;    /* trigger_rx poll during RPU scan */
 
@@ -1245,6 +1240,7 @@ struct sv6160_softc {
 	/* Beacon state (AP/IBSS) */
 	struct timer_list        bcn_timer;
 	bool                     beacon_enabled;
+	bool                     beacon_suspended;
 	u16                      beacon_int;
 };
 
@@ -1291,6 +1287,8 @@ void sv6160_rpu_process_rx_batch(struct sv6160_softc *sc, struct sk_buff *skb);
 int  sv6160_boot_firmware(struct sv6160_softc *sc);
 int  sv6160_sdio_fw_reboot(struct sv6160_softc *sc);
 int  sv6160_core_init(struct sv6160_softc *sc);
+void sv6160_register_gpio_irq(struct sv6160_softc *sc);
+void sv6160_cancel_works(struct sv6160_softc *sc);
 void sv6160_core_exit(struct sv6160_softc *sc);
 int  sv6160_get_sdio_blksize(void);
 

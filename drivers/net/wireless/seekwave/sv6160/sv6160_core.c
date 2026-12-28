@@ -516,8 +516,11 @@ static inline void sv6160_mark_active(struct sv6160_softc *sc);
  * TX path is enabled) should reset last_recv_len=0 before calling. */
 static void sv6160_trigger_rx(struct sv6160_softc *sc)
 {
+	if (READ_ONCE(sc->shutting_down))
+		return;
 	atomic_set(&sc->gpio_irq_pending, 1);
-	schedule_work(&sc->rx_work);
+	if (!READ_ONCE(sc->is_suspended))
+		schedule_work(&sc->rx_work);
 }
 
 /* sc->lock with a recorded owner.
@@ -565,11 +568,13 @@ static void sv6160_quiesce_for_bringup(struct sv6160_softc *sc);
  * the RX drain holds sc->lock), the scan timeout work, mac80211's cancel
  * callback or a recovery path; serializing the request pointer and the
  * in_progress flag through scan_lock prevents two callers from both calling
- * ieee80211_scan_completed() on the same request.  sync_cancel must only be
- * used from contexts that do not hold sc->lock (the scan work may be blocked
- * waiting for it). */
-static void sv6160_scan_finish(struct sv6160_softc *sc, bool aborted,
-			       bool sync_cancel)
+ * ieee80211_scan_completed() on the same request.  If @expected is non-NULL
+ * only that request is completed (protects a newer scan from a stale timeout
+ * work).  sync_cancel must only be used from contexts that do not hold
+ * sc->lock. */
+static void sv6160_scan_finish_req(struct sv6160_softc *sc,
+				   struct ieee80211_scan_request *expected,
+				   bool aborted, bool sync_cancel)
 {
 	struct ieee80211_scan_request *req;
 	struct cfg80211_scan_info info = { .aborted = aborted };
@@ -577,6 +582,10 @@ static void sv6160_scan_finish(struct sv6160_softc *sc, bool aborted,
 
 	spin_lock_irqsave(&sc->scan_lock, flags);
 	req = sc->scan_request;
+	if (expected && req != expected) {
+		spin_unlock_irqrestore(&sc->scan_lock, flags);
+		return;
+	}
 	sc->scan_request = NULL;
 	sc->scan_in_progress = false;
 	spin_unlock_irqrestore(&sc->scan_lock, flags);
@@ -584,14 +593,18 @@ static void sv6160_scan_finish(struct sv6160_softc *sc, bool aborted,
 	if (sync_cancel) {
 		cancel_delayed_work_sync(&sc->scan_timeout);
 		cancel_delayed_work_sync(&sc->scan_poll);
-		cancel_delayed_work_sync(&sc->scan_work);
 	} else {
 		cancel_delayed_work(&sc->scan_timeout);
 		cancel_delayed_work(&sc->scan_poll);
-		cancel_delayed_work(&sc->scan_work);
 	}
 	if (req)
 		ieee80211_scan_completed(sc->hw, &info);
+}
+
+static void sv6160_scan_finish(struct sv6160_softc *sc, bool aborted,
+			       bool sync_cancel)
+{
+	sv6160_scan_finish_req(sc, NULL, aborted, sync_cancel);
 }
 
 /* Finish a hardware scan from our side (aborted) without asking the
@@ -883,6 +896,9 @@ static void sv6160_recover_work_fn(struct work_struct *work)
 	struct sv6160_softc *sc = container_of(work, struct sv6160_softc,
 					       recover_work);
 
+	if (READ_ONCE(sc->shutting_down) || READ_ONCE(sc->is_suspended) ||
+	    !sc->is_started)
+		return;
 	dev_warn(sc->dev,
 		 "SDIO bus wedged at runtime — restarting hw (mmc_hw_reset recovery)\n");
 	/* A wedge under scan traffic is the common case, and mac80211 WARNs when
@@ -896,7 +912,8 @@ static void sv6160_recover_work_fn(struct work_struct *work)
  * recovery (bringup_active) — that path recovers inline via fw_reboot. */
 static void sv6160_trigger_recovery(struct sv6160_softc *sc)
 {
-	if (!sc->is_started || sc->bringup_active || sc->recovering)
+	if (!sc->is_started || sc->bringup_active || sc->recovering ||
+	    READ_ONCE(sc->shutting_down) || READ_ONCE(sc->is_suspended))
 		return;
 
 	/* Rolling count of how often this BUS has needed rescuing: only the
@@ -1466,6 +1483,9 @@ static void sv6160_cmd_gate_work_fn(struct work_struct *work)
 	unsigned long flags;
 	bool stalled;
 
+	if (READ_ONCE(sc->shutting_down) || READ_ONCE(sc->is_suspended))
+		return;
+
 	spin_lock_irqsave(&sc->cmd_gate_lock, flags);
 	stalled = sc->cmd_inflight &&
 		  time_after(jiffies,
@@ -1478,7 +1498,8 @@ static void sv6160_cmd_gate_work_fn(struct work_struct *work)
 
 	sv6160_cmd_gate_kick(sc);
 
-	if (!skb_queue_empty(&sc->cmd_pending))
+	if (!skb_queue_empty(&sc->cmd_pending) &&
+	    !READ_ONCE(sc->shutting_down) && !READ_ONCE(sc->is_suspended))
 		schedule_delayed_work(&sc->cmd_gate_work,
 				      msecs_to_jiffies(50));
 }
@@ -1570,7 +1591,9 @@ int sv6160_rpu_send_cmd(struct sv6160_softc *sc, void *cmd, size_t len,
 	skb_put_data(skb, cmd, len);
 	skb_queue_tail(&sc->cmd_pending, skb);
 	sc->cmd_gate_queued++;
-	schedule_delayed_work(&sc->cmd_gate_work, msecs_to_jiffies(50));
+	if (!READ_ONCE(sc->shutting_down) && !READ_ONCE(sc->is_suspended))
+		schedule_delayed_work(&sc->cmd_gate_work,
+				      msecs_to_jiffies(50));
 	return 0;
 }
 
@@ -1779,7 +1802,12 @@ int sv6160_rpu_scan(struct sv6160_softc *sc,
 	spin_lock_irqsave(&sc->scan_lock, flags);
 	sc->scan_request = req;
 	sc->scan_in_progress = true;
+	sc->scan_ch_idx = 0;
 	spin_unlock_irqrestore(&sc->scan_lock, flags);
+	/* Arm the timeout BEFORE sending: a very fast SCAN_COMPLETE event can
+	 * arrive before hw_scan() gets a chance to schedule it afterwards. */
+	mod_delayed_work(system_wq, &sc->scan_timeout,
+			 msecs_to_jiffies(15000));
 	/* Use RPU_CMD_SCAN (1) — goes through tier-2 LMAC processor.
 	 * Gamely uses this path (NOT pkt_type 0x16 which breaks GPIO).
 	 * The LMAC processor handles scan AND WiFi RX frame delivery. */
@@ -1787,9 +1815,12 @@ int sv6160_rpu_scan(struct sv6160_softc *sc,
 	dev_info(sc->dev, "scan sent: %d ch, id=RPU_CMD_SCAN(%d), size=%zu, ret=%d\n",
 		 le32_to_cpu(cmd->n_channel), RPU_CMD_SCAN, cmd_size, ret);
 	if (ret) {
+		cancel_delayed_work_sync(&sc->scan_timeout);
 		spin_lock_irqsave(&sc->scan_lock, flags);
-		sc->scan_request = NULL;
-		sc->scan_in_progress = false;
+		if (sc->scan_request == req) {
+			sc->scan_request = NULL;
+			sc->scan_in_progress = false;
+		}
 		spin_unlock_irqrestore(&sc->scan_lock, flags);
 	}
 
@@ -2567,6 +2598,8 @@ static void sv6160_fwpeek_work_fn(struct work_struct *work)
 	u32 base = (u32)mod_sweep_base, len = 92, off;
 	u32 sweep = clamp(mod_sweep_len, 0, 0xBBB8);   /* sysfs-writable: bound it */
 
+	if (READ_ONCE(sc->shutting_down) || READ_ONCE(sc->is_suspended))
+		return;
 	if (!sc->is_rpu_ready)
 		goto again;
 
@@ -2619,7 +2652,8 @@ static void sv6160_fwpeek_work_fn(struct work_struct *work)
 		msleep(60);
 	}
 again:
-	if (mod_fwpeek || mod_fwinfo)
+	if ((mod_fwpeek || mod_fwinfo) && !READ_ONCE(sc->shutting_down) &&
+	    !READ_ONCE(sc->is_suspended))
 		schedule_delayed_work(&sc->fwpeek_work, msecs_to_jiffies(500));
 }
 
@@ -2986,7 +3020,6 @@ void sv6160_rpu_process_rx_batch(struct sv6160_softc *sc, struct sk_buff *skb)
 	}
 
 	batch = (struct sv6160_rx_batch_hdr *)skb->data;
-	sc->serias_next_len = 0;
 
 	/* Verify magic in hal_data */
 	if (get_unaligned_le32(batch->hdr.hal_data) != RX_SERIAS_MAGIC) {
@@ -3028,13 +3061,10 @@ void sv6160_rpu_process_rx_batch(struct sv6160_softc *sc, struct sk_buff *skb)
 		}
 
 		/* Each sub-packet's length field carries the NEXT packet's
-		 * length in its upper 16 bits.  Mask it off for the sub-event,
-		 * but keep the one the LAST sub-packet carries: that is the
-		 * batch's chain pointer, and the firmware will not re-assert
-		 * host-wake until whatever it points at has been read
-		 * (hal_io.c rk915_serias_read). */
+		 * length in its upper 16 bits; the drain reads the last one
+		 * directly from rx_buf via sv6160_rx_next_len(), so just mask
+		 * it off for the sub-event. */
 		hdr = (struct rpu_msg_hdr *)ptr;
-		sc->serias_next_len = le32_to_cpu(hdr->length) >> 16;
 		hdr->length = cpu_to_le32(le32_to_cpu(hdr->length) & 0x0000FFFF);
 
 		dev_dbg(sc->dev, "RX_SERIAS[%d]: id=%u len=%u\n",
@@ -3051,16 +3081,10 @@ void sv6160_rpu_process_rx_batch(struct sv6160_softc *sc, struct sk_buff *skb)
 		ptr += pkt_len;
 	}
 
-	/* Only the LAST sub-packet's upper length half is the chain pointer.
-	 * Any earlier exit (inconsistent length, allocation failure) left
-	 * serias_next_len holding a sub-packet's in-aggregate "next", which the
-	 * drain then read as a chain link the firmware never queued -- the -110
-	 * that wedges the controller.  Stop the chain instead. */
 	if (i < pkt_count) {
 		dev_warn_ratelimited(sc->dev,
 				     "RX_SERIAS: truncated at %d of %u, chain stopped\n",
 				     i, pkt_count);
-		sc->serias_next_len = 0;
 	}
 
 	dev_kfree_skb(skb);
@@ -3208,7 +3232,8 @@ static void sv6160_process_tx_done(struct sv6160_softc *sc,
 	 * parked frames waiting for exactly this. */
 	sv6160_free_token(sc, desc_id);
 	ieee80211_wake_queues(sc->hw);
-	schedule_work(&sc->tx_work);
+	if (!READ_ONCE(sc->shutting_down) && !READ_ONCE(sc->is_suspended))
+		schedule_work(&sc->tx_work);
 
 	for (i = 0; i < nframes; i++) {
 		struct sk_buff *f = i ? batch[i - 1] : tx_skb;
@@ -3781,7 +3806,7 @@ static u16 sv6160_rx_next_len(const u8 *buf, size_t len)
 	batch = (const struct sv6160_rx_batch_hdr *)buf;
 	if (len < sizeof(*batch) ||
 	    get_unaligned_le32(batch->hdr.hal_data) != RX_SERIAS_MAGIC)
-		return raw_len >> 16;
+		return 0;
 	pkt_count = le32_to_cpu(batch->pkt_count);
 	if (!pkt_count || pkt_count > SV6160_MAX_AGG_PACKETS)
 		return 0;
@@ -3822,13 +3847,18 @@ void sv6160_rx_drain(struct sv6160_softc *sc)
 	 * consume the flag under sc->lock so two concurrent drain callers can
 	 * never both proceed on one wake; notifications that arrive while a
 	 * drain is running set the flag again and are preserved. */
-	if (!atomic_read(&sc->gpio_irq_pending)) {
+	if (!atomic_read(&sc->gpio_irq_pending) ||
+	    READ_ONCE(sc->shutting_down) || READ_ONCE(sc->is_suspended)) {
 		dev_dbg(sc->dev, "rx_drain: no GPIO pending — skip\n");
 		return;
 	}
 
 	t_enter = ktime_get();
 	mutex_lock(&sc->lock);
+	if (READ_ONCE(sc->shutting_down) || READ_ONCE(sc->is_suspended)) {
+		mutex_unlock(&sc->lock);
+		return;
+	}
 	if (!atomic_xchg(&sc->gpio_irq_pending, 0)) {
 		mutex_unlock(&sc->lock);
 		return;
@@ -4061,8 +4091,9 @@ void sv6160_rx_drain(struct sv6160_softc *sc)
 			 * the next thing this loop does with pkt_len is allocate
 			 * that many bytes and then read AND REWRITE hdr->length at
 			 * offset 20 of it.  A chain pointer of 1..27 -- which
-			 * serias_next_len takes verbatim from a firmware-supplied
-			 * sub-packet -- puts that store in the skb's shared info. */
+			 * sv6160_rx_next_len() reads verbatim from a
+			 * firmware-supplied sub-packet -- puts that store in
+			 * the skb's shared info. */
 			if (rx_next_len < sizeof(struct rpu_msg_hdr)) {
 				dev_warn_ratelimited(sc->dev,
 						     "RX chain advertised a %u-byte link, shorter than the header - stopping\n",
@@ -4137,6 +4168,9 @@ void sv6160_rx_worker(struct work_struct *work)
 {
 	struct sv6160_softc *sc = container_of(work, struct sv6160_softc, rx_work);
 
+	if (READ_ONCE(sc->shutting_down) || READ_ONCE(sc->is_suspended) ||
+	    !READ_ONCE(sc->is_firmware_loaded))
+		return;
 	sv6160_rx_drain(sc);
 }
 
@@ -4146,7 +4180,8 @@ static void sv6160_rx_poll_fn(struct work_struct *work)
 	struct sv6160_softc *sc = container_of(work, struct sv6160_softc,
 					       rx_poll.work);
 
-	if (!sc->is_firmware_loaded)
+	if (!READ_ONCE(sc->is_firmware_loaded) ||
+	    READ_ONCE(sc->shutting_down) || READ_ONCE(sc->is_suspended))
 		return;
 
 	/* Post-init: GPIO IRQ is the sole RX trigger (gamely model).
@@ -4164,7 +4199,8 @@ static void sv6160_rx_poll_fn(struct work_struct *work)
 	/* Init phase: poll for firmware events */
 	sv6160_trigger_rx(sc);
 
-	schedule_delayed_work(&sc->rx_poll, msecs_to_jiffies(100));
+	if (!READ_ONCE(sc->shutting_down) && !READ_ONCE(sc->is_suspended))
+		schedule_delayed_work(&sc->rx_poll, msecs_to_jiffies(100));
 }
 
 /* ===================================================================
@@ -4290,7 +4326,8 @@ static void sv6160_bcn_timer_fn(struct timer_list *t)
 
 	rcu_read_lock();
 	vif = rcu_dereference(sc->vif);
-	if (!sc->beacon_enabled || !vif) {
+	if (!sc->beacon_enabled || !vif || READ_ONCE(sc->shutting_down) ||
+	    READ_ONCE(sc->is_suspended)) {
 		rcu_read_unlock();
 		return;
 	}
@@ -4312,7 +4349,8 @@ static void sv6160_bcn_timer_fn(struct timer_list *t)
 	schedule_work(&sc->tx_work);
 
 resched:
-	if (sc->beacon_enabled && rcu_access_pointer(sc->vif))
+	if (sc->beacon_enabled && rcu_access_pointer(sc->vif) &&
+	    !READ_ONCE(sc->shutting_down) && !READ_ONCE(sc->is_suspended))
 		mod_timer(&sc->bcn_timer,
 			  jiffies + msecs_to_jiffies(sc->beacon_int - 10));
 	rcu_read_unlock();
@@ -4588,29 +4626,20 @@ static void sv6160_mac_stop(struct ieee80211_hw *hw, bool suspend)
 	sc->is_started = false;
 	sc->is_rpu_ready = false;
 	sc->beacon_enabled = false;
-	timer_delete_sync(&sc->bcn_timer);
+	sc->operating = false;
+	sc->assoc = false;
 	cancel_delayed_work_sync(&sc->scan_timeout);
 	cancel_delayed_work_sync(&sc->scan_poll);
-	cancel_delayed_work_sync(&sc->scan_work);
 	spin_lock_irq(&sc->scan_lock);
 	sc->scan_request = NULL;
 	sc->scan_in_progress = false;
 	spin_unlock_irq(&sc->scan_lock);
-	sc->operating = false;
-	sc->assoc = false;
-	cancel_work_sync(&sc->recover_work);
-	cancel_delayed_work_sync(&sc->roc_timeout);
-	cancel_delayed_work_sync(&sc->tx_resync);
-	cancel_delayed_work_sync(&sc->tx_rx_poll);
-	cancel_delayed_work_sync(&sc->rx_poll);
-	cancel_work_sync(&sc->rx_work);
-	cancel_work_sync(&sc->tx_work);
+	timer_delete_sync(&sc->bcn_timer);
+	sv6160_cancel_works(sc);
 	skb_queue_purge(&sc->tx_queue);
 	/* Drop control commands still waiting on the flow-control gate and
 	 * reset the credit, so a restart does not start out with phantom
 	 * in-flight commands. */
-	cancel_delayed_work_sync(&sc->cmd_gate_work);
-	cancel_delayed_work_sync(&sc->fwpeek_work);
 	skb_queue_purge(&sc->cmd_pending);
 	sc->cmd_inflight = 0;
 
@@ -5442,7 +5471,9 @@ static int sv6160_tx_reclaim_all(struct sv6160_softc *sc,
 
 	if (n && mode != SV6160_RECLAIM_DROP) {
 		ieee80211_wake_queues(sc->hw);
-		schedule_work(&sc->tx_work);
+		if (!READ_ONCE(sc->shutting_down) &&
+		    !READ_ONCE(sc->is_suspended))
+			schedule_work(&sc->tx_work);
 	}
 	return n;
 }
@@ -5469,6 +5500,36 @@ static void sv6160_tx_drop_all(struct sv6160_softc *sc)
 	atomic_set(&sc->tx_outstanding, 0);
 }
 
+/* Cancel all works/timers in dependency order.  Periodic/self-requeueing
+ * works are stopped first, then active producers that can arm delayed works
+ * (rx_work can arm cmd_gate/fwpeek; tx_work arms tx_resync and tx_resync arms
+ * tx_work), then the delayed works and one final producer pass. */
+void sv6160_cancel_works(struct sv6160_softc *sc)
+{
+	cancel_delayed_work_sync(&sc->tx_rx_poll);
+	cancel_delayed_work_sync(&sc->rx_poll);
+	cancel_delayed_work_sync(&sc->scan_poll);
+	cancel_delayed_work_sync(&sc->scan_timeout);
+	cancel_delayed_work_sync(&sc->roc_timeout);
+
+	cancel_work_sync(&sc->recover_work);
+	cancel_work_sync(&sc->rx_work);
+	cancel_work_sync(&sc->tx_work);
+	cancel_delayed_work_sync(&sc->tx_resync);
+	cancel_work_sync(&sc->tx_work);
+	cancel_work_sync(&sc->rx_work);
+
+	cancel_delayed_work_sync(&sc->cmd_gate_work);
+	cancel_delayed_work_sync(&sc->fwpeek_work);
+
+	/* Final pass in case a delayed work queued an active one. */
+	cancel_work_sync(&sc->rx_work);
+	cancel_work_sync(&sc->tx_work);
+	cancel_delayed_work_sync(&sc->tx_resync);
+	cancel_delayed_work_sync(&sc->cmd_gate_work);
+	cancel_delayed_work_sync(&sc->fwpeek_work);
+}
+
 /* What mac_stop would have done, for the restart_hw path where mac80211 does
  * not call it (see sv6160_mac_start).  Must run before fw_reboot re-uploads
  * the firmware: every one of these can otherwise put a CMD53 on the bus
@@ -5476,22 +5537,10 @@ static void sv6160_tx_drop_all(struct sv6160_softc *sc)
 static void sv6160_quiesce_for_bringup(struct sv6160_softc *sc)
 {
 	sc->is_rpu_ready = false;
+	sc->beacon_enabled = false;
 	sv6160_scan_abort_local(sc);
-	/* The RX side too.  rx_drain gates only on gpio_irq_pending, so an
-	 * rx_work already queued when the wedge hit -- scan_poll's trigger_rx
-	 * queues one every 500 ms, and a wedge under scan traffic is the common
-	 * case -- would read SDIO address 0 in between two image chunks of the
-	 * re-upload.  scan_abort_local cancels scan_poll but not what it has
-	 * already queued. */
-	cancel_delayed_work_sync(&sc->rx_poll);
-	cancel_work_sync(&sc->rx_work);
 	timer_delete_sync(&sc->bcn_timer);
-	cancel_delayed_work_sync(&sc->roc_timeout);
-	cancel_delayed_work_sync(&sc->tx_resync);
-	cancel_delayed_work_sync(&sc->tx_rx_poll);
-	cancel_delayed_work_sync(&sc->cmd_gate_work);
-	cancel_delayed_work_sync(&sc->fwpeek_work);
-	cancel_work_sync(&sc->tx_work);
+	sv6160_cancel_works(sc);
 	skb_queue_purge(&sc->tx_queue);
 	skb_queue_purge(&sc->cmd_pending);
 	sc->cmd_inflight = 0;
@@ -5542,6 +5591,9 @@ static void sv6160_tx_resync_fn(struct work_struct *work)
 
 	if (mod_tx_stall_ms <= 0 || !sc->tx_token_bmp)
 		return;
+	if (READ_ONCE(sc->shutting_down) || READ_ONCE(sc->is_suspended) ||
+	    !sc->is_rpu_ready)
+		return;
 
 	/* Only meaningful while associated.  Tearing a connection down leaves
 	 * frames in flight that the firmware will never complete, and that is
@@ -5555,7 +5607,9 @@ static void sv6160_tx_resync_fn(struct work_struct *work)
 
 	/* Something completed inside the window -- the pipe is working. */
 	if (time_before(jiffies, sc->last_tx_done + window)) {
-		schedule_delayed_work(&sc->tx_resync, window);
+		if (!READ_ONCE(sc->shutting_down) &&
+		    !READ_ONCE(sc->is_suspended))
+			schedule_delayed_work(&sc->tx_resync, window);
 		return;
 	}
 
@@ -5606,7 +5660,8 @@ static void sv6160_tx_resync_fn(struct work_struct *work)
 		return;
 	}
 
-	schedule_delayed_work(&sc->tx_resync, window);
+	if (!READ_ONCE(sc->shutting_down) && !READ_ONCE(sc->is_suspended))
+		schedule_delayed_work(&sc->tx_resync, window);
 }
 
 /* May `next` ride in the same descriptor as `first`?
@@ -5623,27 +5678,38 @@ static void sv6160_tx_resync_fn(struct work_struct *work)
 static bool sv6160_tx_can_batch(struct sk_buff *first, struct sk_buff *next,
 				u32 fw_queue, unsigned int iv_len)
 {
-	struct ieee80211_qos_hdr *a, *b;
+	struct ieee80211_hdr *a, *b;
 	struct ieee80211_key_conf *ka, *kb;
 	struct ieee80211_tx_info *ib = IEEE80211_SKB_CB(next);
 	unsigned int ahdrlen, bhdrlen;
+	u8 *aqc, *bqc;
 
-	if (first->len < sizeof(*a) || next->len < sizeof(*b))
+	if (first->len < sizeof(a->frame_control) ||
+	    next->len < sizeof(b->frame_control))
 		return false;
-	a = (struct ieee80211_qos_hdr *)first->data;
-	b = (struct ieee80211_qos_hdr *)next->data;
+	a = (struct ieee80211_hdr *)first->data;
+	b = (struct ieee80211_hdr *)next->data;
 
+	if (!ieee80211_is_data_qos(a->frame_control) ||
+	    !ieee80211_is_data_qos(b->frame_control))
+		return false;
 	if (sv6160_tx_queue_map(skb_get_queue_mapping(next)) != fw_queue)
-		return false;
-	if (!ieee80211_is_data_qos(b->frame_control))
 		return false;
 	if (!(ib->flags & IEEE80211_TX_CTL_AMPDU))
 		return false;
 	if (ieee80211_has_protected(a->frame_control) !=
 	    ieee80211_has_protected(b->frame_control))
 		return false;
-	if ((le16_to_cpu(a->qos_ctrl) & IEEE80211_QOS_CTL_TID_MASK) !=
-	    (le16_to_cpu(b->qos_ctrl) & IEEE80211_QOS_CTL_TID_MASK))
+
+	ahdrlen = ieee80211_hdrlen(a->frame_control);
+	bhdrlen = ieee80211_hdrlen(b->frame_control);
+	if (first->len < ahdrlen + iv_len || next->len < bhdrlen + iv_len)
+		return false;
+
+	aqc = ieee80211_get_qos_ctl(a);
+	bqc = ieee80211_get_qos_ctl(b);
+	if ((get_unaligned_le16(aqc) & IEEE80211_QOS_CTL_TID_MASK) !=
+	    (get_unaligned_le16(bqc) & IEEE80211_QOS_CTL_TID_MASK))
 		return false;
 
 	/* One descriptor carries a single encrypt flag and IV length; never
@@ -5654,11 +5720,6 @@ static bool sv6160_tx_can_batch(struct sk_buff *first, struct sk_buff *next,
 	if (ka != kb && (ka || kb))
 		return false;
 	if (ka && ka->iv_len != iv_len)
-		return false;
-
-	ahdrlen = ieee80211_hdrlen(a->frame_control);
-	bhdrlen = ieee80211_hdrlen(b->frame_control);
-	if (first->len < ahdrlen + iv_len || next->len < bhdrlen + iv_len)
 		return false;
 
 	return ether_addr_equal(a->addr1, b->addr1) &&
@@ -5770,6 +5831,8 @@ static void sv6160_wake_tx_queue(struct ieee80211_hw *hw,
 {
 	struct sv6160_softc *sc = hw->priv;
 
+	if (READ_ONCE(sc->shutting_down) || READ_ONCE(sc->is_suspended))
+		return;
 	if (!mod_txq) {
 		ieee80211_handle_wake_tx_queue(hw, txq);
 		return;
@@ -5793,7 +5856,8 @@ static void sv6160_tx_worker(struct work_struct *work)
 	if (!tx_buf)
 		return;
 
-	while ((skb = sv6160_tx_next_skb(sc))) {
+	while (!READ_ONCE(sc->shutting_down) && !READ_ONCE(sc->is_suspended) &&
+	       (skb = sv6160_tx_next_skb(sc))) {
 		struct sv6160_cmd_tx_ctrl *tx_cmd;
 		struct ieee80211_hdr *wh;
 		struct sk_buff *bodies[SV6160_TX_BATCH_MAX];
@@ -5808,7 +5872,7 @@ static void sv6160_tx_worker(struct work_struct *work)
 
 		wh = (struct ieee80211_hdr *)skb->data;
 		frame_len = skb->len;
-		if (frame_len < sizeof(*wh)) {
+		if (frame_len < sizeof(wh->frame_control)) {
 			ieee80211_free_txskb(sc->hw, skb);
 			continue;
 		}
@@ -5963,16 +6027,21 @@ static void sv6160_tx_worker(struct work_struct *work)
 		memcpy(tx_cmd->config_mac_header, skb->data, copy_len);
 		tx_cmd->config_mac_hdr_len = cpu_to_le32(copy_len);
 
-		/* Per-packet crypto params: seq_ctrl always, QoS control for
-		 * QoS data, and the IV the firmware must encrypt under
-		 * (vendor rpu_if.c:1959). */
-		memcpy(tx_cmd->per_pkt_crypto_params[0] +
-		       SV6160_CRYPTO_SEQ_CTRL_OFFSET, &wh->seq_ctrl, 2);
+		/* Per-packet crypto params: seq_ctrl when the frame actually
+		 * has a 24-byte (or longer) header, QoS control for QoS data,
+		 * and the IV the firmware must encrypt under
+		 * (vendor rpu_if.c:1959).  Short control frames (e.g. PS-Poll,
+		 * 16 B) do not have seq_ctrl at the 3-addr offset. */
+		if (frame_len >=
+		    offsetof(struct ieee80211_hdr_3addr, seq_ctrl) +
+		    sizeof(wh->seq_ctrl))
+			memcpy(tx_cmd->per_pkt_crypto_params[0] +
+			       SV6160_CRYPTO_SEQ_CTRL_OFFSET,
+			       &wh->seq_ctrl, 2);
 		if (ieee80211_is_data_qos(wh->frame_control))
 			memcpy(tx_cmd->per_pkt_crypto_params[0] +
 			       SV6160_CRYPTO_QOS_CTRL_OFFSET,
-			       &((struct ieee80211_qos_hdr *)skb->data)->qos_ctrl,
-			       2);
+			       ieee80211_get_qos_ctl(wh), 2);
 		if (iv_len)
 			memcpy(tx_cmd->per_pkt_crypto_params[0] +
 			       SV6160_CRYPTO_IV_OFFSET,
@@ -6028,8 +6097,7 @@ static void sv6160_tx_worker(struct work_struct *work)
 				       &nwh->seq_ctrl, 2);
 				memcpy(tx_cmd->per_pkt_crypto_params[nbatch] +
 				       SV6160_CRYPTO_QOS_CTRL_OFFSET,
-				       &((struct ieee80211_qos_hdr *)nx->data)->qos_ctrl,
-				       2);
+				       ieee80211_get_qos_ctl(nwh), 2);
 				if (iv_len)
 					memcpy(tx_cmd->per_pkt_crypto_params[nbatch] +
 					       SV6160_CRYPTO_IV_OFFSET,
@@ -6106,7 +6174,9 @@ static void sv6160_tx_worker(struct work_struct *work)
 		WRITE_ONCE(sc->tx_writing[desc_id], true);
 		smp_wmb();
 		WRITE_ONCE(sc->tx_pending[slot], skb);
-		if (mod_tx_stall_ms > 0)
+		if (mod_tx_stall_ms > 0 &&
+		    !READ_ONCE(sc->shutting_down) &&
+		    !READ_ONCE(sc->is_suspended))
 			schedule_delayed_work(&sc->tx_resync,
 					      msecs_to_jiffies(mod_tx_stall_ms));
 
@@ -6182,7 +6252,8 @@ static void sv6160_mac_tx(struct ieee80211_hw *hw,
 {
 	struct sv6160_softc *sc = hw->priv;
 
-	if (!sc->is_rpu_ready) {
+	if (!sc->is_rpu_ready || READ_ONCE(sc->shutting_down) ||
+	    READ_ONCE(sc->is_suspended)) {
 		ieee80211_free_txskb(hw, skb);
 		return;
 	}
@@ -6216,74 +6287,6 @@ static void sv6160_mac_tx(struct ieee80211_hw *hw,
 	schedule_work(&sc->tx_work);
 }
 
-/* Channel-sweep scan: host-driven scanning without pkt_type=0x16.
- *
- * Firmware RE shows that pkt_type=0x16 (scan handler) BREAKS the radio:
- * the scan processor writes *0x42000034=0 (RF disable) and clears WiFi
- * MAC control bit 19, killing GPIO notifications for ALL subsequent events.
- *
- * Instead, we implement scan as a channel sweep:
- * 1. Program channel via RPU_CMD_CHANNEL
- * 2. Send NOP to trigger LMAC processor (which processes pending RX frames)
- * 3. Dwell 120ms (beacon interval is typically 100ms)
- * 4. Move to next channel
- *
- * Beacons received on each channel are delivered via the normal RX path
- * (event_enqueue → sdio_tx_trigger → GPIO → rx_worker → mac80211).
- */
-static void sv6160_scan_work_fn(struct work_struct *work)
-{
-	struct sv6160_softc *sc = container_of(work, struct sv6160_softc,
-					       scan_work.work);
-	struct cfg80211_scan_request *sreq;
-	int ch_idx;
-
-	if (!sc->scan_request || !sc->is_rpu_ready) {
-		sc->scan_in_progress = false;
-		return;
-	}
-
-
-	sreq = &sc->scan_request->req;
-
-	/* Two-phase per channel: even idx = program channel + dwell,
-	 * odd idx = send NOP to flush RX after dwell, then advance.
-	 * The NOP triggers the LMAC processor which delivers any
-	 * beacons received during the dwell period. */
-	ch_idx = sc->scan_ch_idx / 2;
-
-	if (ch_idx >= sreq->n_channels) {
-		/* All channels scanned — complete */
-		dev_info(sc->dev, "scan complete: swept %d channels\n",
-			 sreq->n_channels);
-		sv6160_scan_finish(sc, false, false);
-		return;
-	}
-
-	if (sc->scan_ch_idx % 2 == 0) {
-		/* Phase 1: program channel, then dwell */
-		dev_dbg(sc->dev, "scan: ch %d/%d (hw_value=%d)\n",
-			ch_idx + 1, sreq->n_channels,
-			sreq->channels[ch_idx]->hw_value);
-		sv6160_rpu_channel(sc, sreq->channels[ch_idx]->hw_value, 0);
-		sc->scan_ch_idx++;
-
-		/* Dwell 150ms for beacon reception */
-		schedule_delayed_work(&sc->scan_work, msecs_to_jiffies(150));
-	} else {
-		/* Phase 2: after dwell, re-send channel command to trigger
-		 * LMAC processor. NOP responses don't trigger GPIO (firmware
-		 * blocks them via *0x10005514 check). But channel commands
-		 * DO trigger GPIO and also run the LMAC processor which
-		 * delivers any pending WiFi RX frames. */
-		sv6160_rpu_channel(sc, sreq->channels[ch_idx]->hw_value, 0);
-		sc->scan_ch_idx++;
-
-		/* Brief pause then next channel */
-		schedule_delayed_work(&sc->scan_work, msecs_to_jiffies(10));
-	}
-}
-
 /*
  * TX-triggered RX polling — after each TX frame, poll for RX data for
  * up to 3 seconds.  This picks up auth/assoc responses that the firmware
@@ -6294,7 +6297,8 @@ static void sv6160_tx_rx_poll_fn(struct work_struct *work)
 	struct sv6160_softc *sc = container_of(work, struct sv6160_softc,
 					       tx_rx_poll.work);
 
-	if (!sc->is_started || !sc->is_rpu_ready)
+	if (!sc->is_started || !sc->is_rpu_ready ||
+	    READ_ONCE(sc->shutting_down) || READ_ONCE(sc->is_suspended))
 		return;
 
 	/* Do NOT reset the stale guard here.  This poll fires every 50ms after
@@ -6306,7 +6310,8 @@ static void sv6160_tx_rx_poll_fn(struct work_struct *work)
 	sv6160_trigger_rx(sc);
 
 	/* Keep polling every 50ms for up to 3s after last TX */
-	if (time_before(jiffies, sc->last_tx_time + msecs_to_jiffies(3000)))
+	if (time_before(jiffies, sc->last_tx_time + msecs_to_jiffies(3000)) &&
+	    !READ_ONCE(sc->shutting_down) && !READ_ONCE(sc->is_suspended))
 		schedule_delayed_work(&sc->tx_rx_poll, msecs_to_jiffies(50));
 }
 
@@ -6315,7 +6320,8 @@ static void sv6160_scan_poll_fn(struct work_struct *work)
 	struct sv6160_softc *sc = container_of(work, struct sv6160_softc,
 					       scan_poll.work);
 
-	if (!sc->scan_in_progress)
+	if (!READ_ONCE(sc->scan_in_progress) ||
+	    READ_ONCE(sc->shutting_down) || READ_ONCE(sc->is_suspended))
 		return;
 
 	/* Do NOT reset the stale guard (see sv6160_tx_rx_poll_fn) — zeroing it
@@ -6323,22 +6329,26 @@ static void sv6160_scan_poll_fn(struct work_struct *work)
 	 * host.  Only the default channel-sweep path is used now; this poll is
 	 * a fallback for scan_mode=1. */
 	sv6160_trigger_rx(sc);
-	schedule_delayed_work(&sc->scan_poll, msecs_to_jiffies(500));
+	if (READ_ONCE(sc->scan_in_progress) && !READ_ONCE(sc->shutting_down) &&
+	    !READ_ONCE(sc->is_suspended))
+		schedule_delayed_work(&sc->scan_poll, msecs_to_jiffies(500));
 }
 
 static void sv6160_scan_timeout_fn(struct work_struct *work)
 {
 	struct sv6160_softc *sc = container_of(work, struct sv6160_softc,
 					       scan_timeout.work);
-	bool active;
+	struct ieee80211_scan_request *req;
+	int ch_idx;
 
 	spin_lock_irq(&sc->scan_lock);
-	active = sc->scan_request != NULL;
+	req = sc->scan_request;
+	ch_idx = sc->scan_ch_idx;
 	spin_unlock_irq(&sc->scan_lock);
 
-	if (active) {
-		dev_warn(sc->dev, "scan timeout at ch %d\n", sc->scan_ch_idx);
-		sv6160_scan_finish(sc, true, false);
+	if (req) {
+		dev_warn(sc->dev, "scan timeout at ch %d\n", ch_idx);
+		sv6160_scan_finish_req(sc, req, true, false);
 	}
 }
 
@@ -6351,17 +6361,15 @@ static int sv6160_mac_hw_scan(struct ieee80211_hw *hw,
 	if (!sc->is_rpu_ready)
 		return -EIO;
 
+	spin_lock_irq(&sc->scan_lock);
 	if (sc->scan_in_progress) {
+		spin_unlock_irq(&sc->scan_lock);
 		/* Previous scan still in-flight — abort it cleanly so
 		 * mac80211's scan FSM doesn't get stuck. */
 		sv6160_scan_finish(sc, true, true);
+	} else {
+		spin_unlock_irq(&sc->scan_lock);
 	}
-
-	spin_lock_irq(&sc->scan_lock);
-	sc->scan_request = req;
-	sc->scan_in_progress = true;
-	spin_unlock_irq(&sc->scan_lock);
-	sc->scan_ch_idx = 0;
 
 	/* A real off-channel scan de-commits the RF and clears the LMAC PLL
 	 * table; every connect re-arms through a full bring-up on the operating
@@ -6407,23 +6415,10 @@ static int sv6160_mac_hw_scan(struct ieee80211_hw *hw,
 			 req->req.n_channels);
 		ret = sv6160_rpu_scan(sc, req);
 		if (ret) {
-			/* Fail it cleanly.  Scheduling the channel-sweep here
-			 * looked like a fallback but could not be one:
-			 * sv6160_rpu_scan() has already dropped scan_request, so
-			 * scan_work bailed at once without completing anything,
-			 * and mac80211 stayed in SCAN_HW_SCANNING until a module
-			 * reload -- no scan, no roam, and the next restart_hw
-			 * WARNed "called with hardware scan in progress".  A
-			 * command that cannot go out means the bus is wedged; the
-			 * recovery ladder is the fallback. */
 			dev_warn(sc->dev, "RPU_CMD_SCAN failed (%d)\n", ret);
 			return ret;
 		}
 	}
-
-	/* Timeout for scan completion */
-	schedule_delayed_work(&sc->scan_timeout,
-			      msecs_to_jiffies(15000));
 
 	return 0;
 }
@@ -7292,11 +7287,11 @@ int sv6160_core_init(struct sv6160_softc *sc)
 	INIT_DELAYED_WORK(&sc->scan_timeout, sv6160_scan_timeout_fn);
 	INIT_DELAYED_WORK(&sc->scan_poll, sv6160_scan_poll_fn);
 	INIT_DELAYED_WORK(&sc->tx_rx_poll, sv6160_tx_rx_poll_fn);
-	INIT_DELAYED_WORK(&sc->scan_work, sv6160_scan_work_fn);
 	timer_setup(&sc->bcn_timer, sv6160_bcn_timer_fn, 0);
 	skb_queue_head_init(&sc->tx_queue);
 
 	sc->hw->wiphy->max_scan_ssids    = SV6160_MAX_NUM_SSIDS;
+	sc->beacon_suspended = false;
 	sc->hw->wiphy->max_scan_ie_len   = 256;
 	sc->hw->wiphy->interface_modes   = BIT(NL80211_IFTYPE_STATION) |
 					   BIT(NL80211_IFTYPE_AP) |
@@ -7374,6 +7369,11 @@ int sv6160_core_init(struct sv6160_softc *sc)
 	 * have called .start, whose fw_reboot toggles the flag itself). */
 	WRITE_ONCE(sc->is_firmware_loaded, true);
 
+	/* Register the GPIO host-wake IRQ before exposing the wiphy: userspace
+	 * can bring wlan0 up immediately after wiphy registration, and mac_start
+	 * needs GPIO delivery for RESET_COMPLETE. */
+	sv6160_register_gpio_irq(sc);
+
 	ret = ieee80211_register_hw(sc->hw);
 	if (ret) {
 		dev_err(sc->dev, "ieee80211_register_hw failed: %d\n", ret);
@@ -7389,27 +7389,30 @@ int sv6160_core_init(struct sv6160_softc *sc)
 void sv6160_core_exit(struct sv6160_softc *sc)
 {
 	debugfs_remove_recursive(sc->debugfs_dir);
+	WRITE_ONCE(sc->shutting_down, true);
 	WRITE_ONCE(sc->is_firmware_loaded, false);
 	sc->bringup_active = true;   /* block any late recovery scheduling */
+	sc->is_rpu_ready = false;
+	sc->is_started = false;
 	sc->beacon_enabled = false;
+	sc->assoc = false;
+
+	/* Finish any scan and quiesce IRQ-driven work before unregister, so
+	 * nothing calls ieee80211_restart_hw()/scan_completed() underneath it. */
+	sv6160_scan_finish(sc, true, true);
 	timer_delete_sync(&sc->bcn_timer);
-	cancel_work_sync(&sc->recover_work);
-	cancel_delayed_work_sync(&sc->roc_timeout);
-	cancel_delayed_work_sync(&sc->tx_resync);
-	cancel_delayed_work_sync(&sc->tx_rx_poll);
-	cancel_delayed_work_sync(&sc->scan_work);
-	cancel_delayed_work_sync(&sc->scan_poll);
-	cancel_delayed_work_sync(&sc->scan_timeout);
-	cancel_delayed_work_sync(&sc->cmd_gate_work);
-	cancel_delayed_work_sync(&sc->fwpeek_work);
-	cancel_delayed_work_sync(&sc->rx_poll);
 	cancel_work_sync(&sc->rx_work);
-	cancel_work_sync(&sc->tx_work);
+	cancel_work_sync(&sc->recover_work);
+	cancel_delayed_work_sync(&sc->rx_poll);
+	sv6160_cancel_works(sc);
+
+	/* After unregister no mac80211 callback can queue new work/timers. */
+	ieee80211_unregister_hw(sc->hw);
+	sv6160_cancel_works(sc);
 	skb_queue_purge(&sc->tx_queue);
 	skb_queue_purge(&sc->cmd_pending);
 	sc->cmd_inflight = 0;
 	sv6160_tx_drop_all(sc);
-	ieee80211_unregister_hw(sc->hw);
 }
 
 MODULE_DESCRIPTION("Seekwave SV6160 / Rockchip RK915 WiFi Driver");
