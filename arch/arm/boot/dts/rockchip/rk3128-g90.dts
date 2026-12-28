@@ -132,7 +132,6 @@
 };
 
 &sdio {
-	fifo-mode;
 	bus-width = <4>;
 	cap-sd-highspeed;
 	cap-sdio-irq;
