@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * G90 RK3128 handheld - minimal mainline boot device tree
+ *
+ * Derived from the stock rk3128-evb-ddr3-v10-linux DTB. This tree only
+ * describes what is needed to boot to an initramfs over UART1 and keep the
+ * board powered; display, audio, input, battery and WiFi are left for later
+ * bring-up.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include "rk3128.dtsi"
+
+/ {
+	model = "G90 RK3128 Handheld";
+	compatible = "rockchip,rk3128-g90", "rockchip,rk3128";
+
+	aliases {
+		mmc0 = &sdmmc;
+	};
+
+	chosen {
+		stdout-path = &uart1;
+	};
+
+	memory@60000000 {
+		device_type = "memory";
+		/* Placeholder; U-Boot fixes this up from the DDR size. */
+		reg = <0x60000000 0x20000000>;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+		pinctrl-names = "default";
+		pinctrl-0 = <&led_pins>;
+
+		led_rgb_red: led-rgb-red {
+			label = "g90:rgb:red";
+			gpios = <&gpio3 RK_PC5 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led_rgb_green: led-rgb-green {
+			label = "g90:rgb:green";
+			gpios = <&gpio1 RK_PA7 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led_rgb_blue: led-rgb-blue {
+			label = "g90:rgb:blue";
+			gpios = <&gpio3 RK_PC4 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led_charge_red: led-charge-red {
+			label = "g90:charge:red";
+			gpios = <&gpio2 RK_PD2 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led_charge_blue: led-charge-blue {
+			label = "g90:charge:blue";
+			gpios = <&gpio2 RK_PD3 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+	};
+
+	vcc_sys: regulator-vcc-sys {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_sys";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	vcc_sdmmc: regulator-vcc-sdmmc {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_sdmmc";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio1 RK_PB6 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sdmmc_pwren>;
+		startup-delay-us = <1000>;
+	};
+
+	pwr_hold: regulator-pwr-hold {
+		compatible = "regulator-fixed";
+		regulator-name = "pwr_hold";
+		gpio = <&gpio0 RK_PD1 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pwr_hold_pin>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+&sdmmc {
+	/*
+	 * Linux's dw_mmc supports RK3128's external DMA interface; leave
+	 * fifo-mode out unless the DMA path turns out to be broken on G90.
+	 */
+	bus-width = <4>;
+	cap-sd-highspeed;
+	max-frequency = <50000000>;
+	disable-wp;
+	no-sdio;
+	no-mmc;
+	vmmc-supply = <&vcc_sdmmc>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&sdmmc_clk &sdmmc_cmd &sdmmc_bus4 &sdmmc_det>;
+	status = "okay";
+};
+
+&uart1 {
+	status = "okay";
+};
+
+&watchdog {
+	/* Default DesignWare TOP counter values (2^16 .. 2^31 cycles). */
+	snps,watchdog-tops = <0x00010000 0x00020000 0x00040000 0x00080000
+			      0x00100000 0x00200000 0x00400000 0x00800000
+			      0x01000000 0x02000000 0x04000000 0x08000000
+			      0x10000000 0x20000000 0x40000000 0x80000000>;
+	timeout-sec = <20>;
+	status = "okay";
+};
+
+&pinctrl {
+	leds {
+		led_pins: led-pins {
+			rockchip,pins = <3 RK_PC5 RK_FUNC_GPIO &pcfg_pull_none>,
+					<1 RK_PA7 RK_FUNC_GPIO &pcfg_pull_none>,
+					<3 RK_PC4 RK_FUNC_GPIO &pcfg_pull_none>,
+					<2 RK_PD2 RK_FUNC_GPIO &pcfg_pull_none>,
+					<2 RK_PD3 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	pwr-gpio {
+		pwr_hold_pin: pwr-hold-pin {
+			rockchip,pins = <0 RK_PD1 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
