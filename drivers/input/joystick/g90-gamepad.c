@@ -152,8 +152,8 @@ static void __g90_led_show_color(struct g90_gamepad *g, unsigned int mode)
 	for (i = 0; i < G90_NUM_LEDS; i++)
 		g->subled[i].intensity = g90_led_colors[mode][i];
 
-	/* Re-run the class callback, which recalculates and writes the GPIOs. */
-	led_set_brightness(&g->mc.led_cdev, g->mc.led_cdev.brightness);
+	/* Write synchronously; avoid leaving LED core work queued on suspend. */
+	led_set_brightness_sync(&g->mc.led_cdev, g->mc.led_cdev.brightness);
 }
 
 static void g90_led_work(struct work_struct *work)
@@ -233,6 +233,7 @@ static void g90_led_stop(void *data)
 	g->led_work_armed = false;
 	mutex_unlock(&g->lock);
 	cancel_delayed_work_sync(&g->led_work);
+	flush_work(&g->mc.led_cdev.set_brightness_work);
 
 	for (i = 0; i < G90_NUM_LEDS; i++)
 		gpiod_set_value_cansleep(g->led_gpio[i], 0);
@@ -617,8 +618,8 @@ static int g90_probe_led(struct g90_gamepad *g)
 
 	INIT_DELAYED_WORK(&g->led_work, g90_led_work);
 
-	init.devicename = "g90:rgb";
-	init.default_label = "g90:rgb";
+	init.devicename = "g90";
+	init.default_label = "rgb";
 
 	ret = devm_led_classdev_multicolor_register_ext(dev, &g->mc, &init);
 	if (ret)
@@ -655,16 +656,25 @@ static int g90_probe(struct platform_device *pdev)
 	mutex_init(&g->lock);
 	platform_set_drvdata(pdev, g);
 
-	g->poll_ms = G90_DEFAULT_POLL_MS;
-	g->debounce = G90_DEFAULT_DEBOUNCE;
 	g->full_mv = G90_DEFAULT_FULL_MV;
 	g->axis_to_dpad = false;
 
-	device_property_read_u32(dev, "poll-interval-ms", &g->poll_ms);
+	if (device_property_read_u32(dev, "poll-interval-ms", &g->poll_ms) &&
+	    device_property_read_u32(dev, "poll-interval", &g->poll_ms))
+		g->poll_ms = G90_DEFAULT_POLL_MS;
 	if (!g->poll_ms)
 		g->poll_ms = G90_DEFAULT_POLL_MS;
 
-	device_property_read_u32(dev, "debounce-samples", &g->debounce);
+	if (device_property_read_u32(dev, "debounce-samples", &g->debounce)) {
+		u32 debounce_ms;
+
+		if (!device_property_read_u32(dev, "debounce-interval",
+					      &debounce_ms))
+			g->debounce = max(1U, (debounce_ms + g->poll_ms - 1) /
+					     g->poll_ms);
+		else
+			g->debounce = G90_DEFAULT_DEBOUNCE;
+	}
 	if (!g->debounce)
 		g->debounce = G90_DEFAULT_DEBOUNCE;
 
@@ -756,6 +766,7 @@ static int g90_suspend(struct device *dev)
 	struct g90_gamepad *g = dev_get_drvdata(dev);
 
 	cancel_delayed_work_sync(&g->led_work);
+	flush_work(&g->mc.led_cdev.set_brightness_work);
 	gpiod_set_value_cansleep(g->led_gpio[0], 0);
 	gpiod_set_value_cansleep(g->led_gpio[1], 0);
 	gpiod_set_value_cansleep(g->led_gpio[2], 0);

@@ -80,7 +80,7 @@
 			label = "power";
 			gpios = <&gpio0 RK_PB0 GPIO_ACTIVE_LOW>;
 			linux,code = <KEY_POWER>;
-			linux,debounce-interval = <30>;
+			debounce-interval = <30>;
 			wakeup-source;
 		};
 	};

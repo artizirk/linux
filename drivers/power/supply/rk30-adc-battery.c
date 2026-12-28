@@ -111,16 +111,23 @@ static void rk30_battery_update(struct rk30_adc_battery *bat)
 		return;
 	}
 
-	charging = bat->is_dc_charge && bat->dc_det &&
-		   gpiod_get_value_cansleep(bat->dc_det);
+	charging = false;
+	if (bat->is_dc_charge && bat->dc_det) {
+		int det = gpiod_get_value_cansleep(bat->dc_det);
+
+		if (det < 0)
+			dev_err_ratelimited(bat->dev,
+					    "failed to read DC detect GPIO: %d\n",
+					    det);
+		else
+			charging = det > 0;
+	}
 
 	if (charging)
 		curve = bat->chg_voltage;
 	else
 		curve = bat->dis_voltage;
 
-	/* Match the vendor gauge: clamp to the ends of the active curve. */
-	mv = clamp(mv, (int)curve[0], (int)curve[RK30_CURVE_POINTS - 1]);
 	capacity = rk30_battery_curve_to_capacity(curve, mv);
 
 	if (charging)
