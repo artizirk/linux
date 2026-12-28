@@ -563,6 +563,7 @@ static int sv6160_tx_reclaim_all(struct sv6160_softc *sc,
 				 enum sv6160_reclaim mode);
 static void sv6160_tx_drop_all(struct sv6160_softc *sc);
 static void sv6160_quiesce_for_bringup(struct sv6160_softc *sc);
+static void sv6160_reset_vo_ba(struct sv6160_softc *sc);
 
 /* Finish a scan exactly once.  Completion can come from an RPU event (while
  * the RX drain holds sc->lock), the scan timeout work, mac80211's cancel
@@ -4628,6 +4629,7 @@ static void sv6160_mac_stop(struct ieee80211_hw *hw, bool suspend)
 	sc->beacon_enabled = false;
 	sc->operating = false;
 	sc->assoc = false;
+	sv6160_reset_vo_ba(sc);
 	cancel_delayed_work_sync(&sc->scan_timeout);
 	cancel_delayed_work_sync(&sc->scan_poll);
 	spin_lock_irq(&sc->scan_lock);
@@ -4804,6 +4806,7 @@ static void sv6160_mac_remove_interface(struct ieee80211_hw *hw,
 
 	sc->operating = false;
 	sc->assoc = false;
+	sv6160_reset_vo_ba(sc);
 	rcu_assign_pointer(sc->vif, NULL);
 	synchronize_rcu();
 }
@@ -5003,6 +5006,7 @@ static void sv6160_mac_bss_info_changed(struct ieee80211_hw *hw,
 		dev_info(sc->dev, "Setting BSSID %pM (BSSID only, pre-auth) operating=%d\n",
 			info->bssid, sc->operating);
 		sc->assoc = false;
+		sv6160_reset_vo_ba(sc);
 		/* The BSSID going away means the old link is gone: anything
 		 * still in flight for it will never be completed, and holding
 		 * those descriptors would gate the AC through the next
@@ -5052,6 +5056,7 @@ static void sv6160_mac_bss_info_changed(struct ieee80211_hw *hw,
 		} else {
 			sc->operating = false;
 			sc->assoc = false;
+			sv6160_reset_vo_ba(sc);
 			eth_zero_addr(sc->cqm_bssid);
 			sc->cqm_avg_valid = false;
 			sc->cqm_last_event = 0;
@@ -5545,6 +5550,7 @@ static void sv6160_quiesce_for_bringup(struct sv6160_softc *sc)
 	skb_queue_purge(&sc->cmd_pending);
 	sc->cmd_inflight = 0;
 	sc->txs_resync_runs = 0;
+	sv6160_reset_vo_ba(sc);
 	sv6160_tx_drop_all(sc);
 }
 
@@ -5826,6 +5832,54 @@ static struct sk_buff *sv6160_tx_next_skb(struct sv6160_softc *sc)
 	return skb;
 }
 
+/* Open a TX BlockAck session for AC_VO data.
+ *
+ * mac80211's aggregation trigger (ieee80211_aggr_check) skips AC_VO on
+ * purpose, so interactive traffic -- OpenSSH marks its packets EF (DSCP 46 ->
+ * TID 6 / AC_VO) -- never enters the TX BA / A-MPDU path.  Without
+ * IEEE80211_TX_CTL_AMPDU the driver cannot batch frames into one descriptor,
+ * leaving only two single-frame descriptors per AC in flight between ~20 ms
+ * firmware completion wakeups.  That caps AC_VO at roughly 100 frames/s:
+ * a bursty full-screen redraw (top over SSH) fills the queue and turns a
+ * 10 ms link into 200-400 ms RTT.
+ *
+ * The mac80211 API explicitly allows a subsystem (normally rate control) to
+ * call ieee80211_start_tx_ba_session().  Request it from the TX wakeup path
+ * only while this txq has frames pending, rate-limited per TID to one attempt
+ * per second (so a rejected/stopped session is retried, but a peer DELBA
+ * with an empty queue does not immediately generate ADDBA traffic).  The
+ * existing TX descriptor batching then handles AC_VO like BE/VI, with
+ * aggregate_mpdu set as required by the firmware. */
+static void sv6160_reset_vo_ba(struct sv6160_softc *sc)
+{
+	int tid;
+
+	for (tid = 0; tid < IEEE80211_FIRST_TSPEC_TSID; tid++)
+		WRITE_ONCE(sc->vo_ba_retry_jiffies[tid], 0);
+}
+
+static void sv6160_start_vo_ba(struct sv6160_softc *sc,
+			       struct ieee80211_txq *txq)
+{
+	unsigned long frames = 0, next, now = jiffies;
+
+	/* TIDs 8..15 are TSPEC TSIDs (rejected by mac80211 with WARN_ON) and
+	 * 16 is the management txq; AC_VO data uses 6/7. */
+	if (txq->ac != IEEE80211_AC_VO || !txq->sta ||
+	    txq->tid >= IEEE80211_FIRST_TSPEC_TSID)
+		return;
+
+	ieee80211_txq_get_depth(txq, &frames, NULL);
+	if (!frames)
+		return;
+
+	next = READ_ONCE(sc->vo_ba_retry_jiffies[txq->tid]);
+	if (next && time_before(now, next))
+		return;
+	WRITE_ONCE(sc->vo_ba_retry_jiffies[txq->tid], now + HZ);
+	ieee80211_start_tx_ba_session(txq->sta, txq->tid, 0);
+}
+
 static void sv6160_wake_tx_queue(struct ieee80211_hw *hw,
 				 struct ieee80211_txq *txq)
 {
@@ -5833,6 +5887,7 @@ static void sv6160_wake_tx_queue(struct ieee80211_hw *hw,
 
 	if (READ_ONCE(sc->shutting_down) || READ_ONCE(sc->is_suspended))
 		return;
+	sv6160_start_vo_ba(sc, txq);
 	if (!mod_txq) {
 		ieee80211_handle_wake_tx_queue(hw, txq);
 		return;

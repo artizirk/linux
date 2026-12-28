@@ -1183,6 +1183,10 @@ struct sv6160_softc {
 
 	/* mac80211 state */
 	struct ieee80211_vif __rcu *vif;
+	/* Per-TID next time we may ask mac80211 to open a TX BlockAck session.
+	 * mac80211's rate-control hook deliberately skips AC_VO, so the driver
+	 * requests it (TID 6/7) when it sees interactive traffic there. */
+	unsigned long            vo_ba_retry_jiffies[IEEE80211_FIRST_TSPEC_TSID];
 	/* Copy of vif->addr, taken in .add_interface while the VIF is alive.
 	 * VIF_CFG is also sent from paths that run during VIF teardown, where
 	 * dereferencing sc->vif rebooted the board; and wiphy->perm_addr is NOT
