@@ -19,6 +19,7 @@
 	compatible = "rockchip,rk3128-g90", "rockchip,rk3128";
 
 	aliases {
+		ethernet0 = &wifi;
 		mmc0 = &sdmmc;
 	};
 
@@ -147,7 +148,7 @@
 	#size-cells = <0>;
 	status = "okay";
 
-	wifi@1 {
+	wifi: wifi@1 {
 		compatible = "seekwave,sv6160";
 		reg = <1>;
 		interrupt-parent = <&gpio3>;
