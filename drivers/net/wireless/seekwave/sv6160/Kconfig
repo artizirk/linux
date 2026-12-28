@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config SV6160
+	tristate "Seekwave SV6160 / Rockchip RK915 SDIO WiFi"
+	depends on MAC80211
+	depends on MMC
+	depends on ARM || ARM64 || COMPILE_TEST
+	select FW_LOADER
+	help
+	  Mainline driver for Seekwave SV6160 (Rockchip RK915) SoftMAC Wi-Fi.
+	  Targeted for RK3326 handhelds (XF40H) and RK3128 handhelds (G90).

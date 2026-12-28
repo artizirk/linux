@@ -388,6 +388,12 @@ static u32 dw_mci_prepare_command(struct mmc_host *mmc, struct mmc_command *cmd)
 	    (cmd->opcode == SD_IO_RW_DIRECT &&
 	     ((cmd->arg >> 9) & 0x1FFFF) == SDIO_CCCR_ABORT))
 		cmdr |= SDMMC_CMD_STOP;
+	else if (cmd->opcode == SD_IO_RW_DIRECT)
+		/*
+		 * CMD52 has no data phase but must still wait for any
+		 * previous CMD53 data transfer to complete.
+		 */
+		cmdr |= SDMMC_CMD_PRV_DAT_WAIT;
 	else if (cmd->opcode != MMC_SEND_STATUS && cmd->data)
 		cmdr |= SDMMC_CMD_PRV_DAT_WAIT;
 
@@ -1308,7 +1314,8 @@ static void dw_mci_setup_bus(struct dw_mci *host, bool force_clkinit)
 
 		/* enable clock; only low power if no SDIO */
 		clk_en_a = SDMMC_CLKEN_ENABLE;
-		if (!test_bit(DW_MMC_CARD_NO_LOW_PWR, &host->flags))
+		if (!test_bit(DW_MMC_CARD_NO_LOW_PWR, &host->flags) &&
+		    !(host->mmc->caps2 & MMC_CAP2_WIFI_RK912))
 			clk_en_a |= SDMMC_CLKEN_LOW_PWR;
 		mci_writel(host, CLKENA, clk_en_a);
 
@@ -3029,6 +3036,9 @@ static void dw_mci_init_dma(struct dw_mci *host)
 {
 	int addr_config;
 	struct device *dev = host->dev;
+
+	if (device_property_read_bool(dev, "fifo-mode"))
+		goto no_dma;
 
 	/*
 	* Check tansfer mode from HCON[17:16]

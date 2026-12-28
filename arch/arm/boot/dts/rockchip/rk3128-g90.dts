@@ -11,6 +11,7 @@
 /dts-v1/;
 
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
 #include "rk3128.dtsi"
 
 / {
@@ -98,6 +99,15 @@
 		regulator-always-on;
 		regulator-boot-on;
 	};
+
+	sdio_pwrseq: sdio-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		pinctrl-names = "default";
+		pinctrl-0 = <&wifi_pwrseq_pins>;
+		reset-gpios = <&gpio0 RK_PA0 GPIO_ACTIVE_LOW>,
+			      <&gpio2 RK_PC5 GPIO_ACTIVE_LOW>;
+		post-power-on-delay-ms = <200>;
+	};
 };
 
 &sdmmc {
@@ -119,6 +129,32 @@
 
 &uart1 {
 	status = "okay";
+};
+
+&sdio {
+	fifo-mode;
+	bus-width = <4>;
+	cap-sd-highspeed;
+	cap-sdio-irq;
+	keep-power-in-suspend;
+	/* Stock G90 SDIO runs at 30 MHz, not the SoC maximum. */
+	max-frequency = <30000000>;
+	non-removable;
+	mmc-pwrseq = <&sdio_pwrseq>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&sdio_clk &sdio_cmd &sdio_bus4>;
+	supports-rk912;
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	wifi@1 {
+		compatible = "seekwave,sv6160";
+		reg = <1>;
+		interrupt-parent = <&gpio3>;
+		interrupts = <RK_PC1 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "host-wake";
+	};
 };
 
 &watchdog {
@@ -145,6 +181,13 @@
 	pwr-gpio {
 		pwr_hold_pin: pwr-hold-pin {
 			rockchip,pins = <0 RK_PD1 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	wifi {
+		wifi_pwrseq_pins: wifi-pwrseq-pins {
+			rockchip,pins = <0 RK_PA0 RK_FUNC_GPIO &pcfg_pull_none>,
+					<2 RK_PC5 RK_FUNC_GPIO &pcfg_pull_none>;
 		};
 	};
 };
