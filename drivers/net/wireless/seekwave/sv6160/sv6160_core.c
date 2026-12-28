@@ -6485,8 +6485,22 @@ static int sv6160_mac_ampdu_action(struct ieee80211_hw *hw,
 	enum ieee80211_ampdu_mlme_action action = params->action;
 	u16 tid = params->tid;
 
-	if (!sc->is_rpu_ready)
+	if (!sc->is_rpu_ready) {
+		/* mac80211 tears down BA sessions while unregistering/stopping;
+		 * stop callbacks must still succeed even though the RPU is gone. */
+		if (action == IEEE80211_AMPDU_TX_STOP_CONT ||
+		    action == IEEE80211_AMPDU_TX_STOP_FLUSH ||
+		    action == IEEE80211_AMPDU_TX_STOP_FLUSH_CONT) {
+			if (sta)
+				ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr,
+							       tid);
+			return 0;
+		}
+		if (action == IEEE80211_AMPDU_RX_STOP ||
+		    action == IEEE80211_AMPDU_TX_OPERATIONAL)
+			return 0;
 		return -EIO;
+	}
 
 	dev_info(sc->dev, "ampdu_action: action=%d tid=%u ssn=%u buf=%u\n",
 		 action, tid, params->ssn, params->buf_size);
