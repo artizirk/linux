@@ -14,8 +14,9 @@
  * docs/gamepad-driver-re.md for the reconstructed vendor behaviour.
  *
  * Differences from the vendor driver, on purpose:
- *   - keys and sticks share one polled input device instead of 18 per-key
- *     IRQs plus a polled device plus a second "udt_keyboard" device;
+ *   - the 18 buttons use GPIO IRQs with a short software debounce work, while
+ *     only the muxed stick axes share one polled input device; the vendor
+ *     also had a separate "udt_keyboard" device for volume-down;
  *   - the LED is a standard multicolor LED class device, with the legacy
  *     led_ctrl attribute kept on top for the stock userspace;
  *   - no anti-tamper, no usermode helper, no rk_anti/first_start attributes;
@@ -28,6 +29,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
 #include <linux/input.h>
+#include <linux/interrupt.h>
 #include <linux/led-class-multicolor.h>
 #include <linux/leds.h>
 #include <linux/minmax.h>
@@ -48,8 +50,9 @@
 #define G90_DPAD_HIGH		13	/* > 13 => one direction */
 #define G90_DPAD_LOW		4	/* <= 4 => the other */
 #define G90_LED_LOOP_MS		1000
-#define G90_DEFAULT_POLL_MS	20
-#define G90_DEFAULT_DEBOUNCE	2
+#define G90_DEFAULT_POLL_MS	10
+#define G90_DEFAULT_DEBOUNCE_MS	10
+#define G90_MAX_DEBOUNCE_MS	1000
 #define G90_DEFAULT_FULL_MV	3300
 
 /* Recovered from the vendor key map table at 0xc0c8da8c. */
@@ -61,11 +64,15 @@ static const u16 g90_default_keycodes[] = {
 	BTN_THUMBL, BTN_THUMBR,
 };
 
+struct g90_gamepad;
+
 struct g90_key {
+	struct g90_gamepad *g;
 	struct gpio_desc *gpiod;
 	u16 code;
 	bool state;
-	unsigned int stable;
+	int irq;
+	struct delayed_work work;
 };
 
 /* One entry per mux state (bit 0 = mux-gpios[0], bit 1 = mux-gpios[1]). */
@@ -108,7 +115,7 @@ struct g90_gamepad {
 	struct g90_key keys[G90_MAX_KEYS];
 	unsigned int nkeys;
 	unsigned int poll_ms;
-	unsigned int debounce;
+	unsigned int debounce_ms;
 	unsigned int full_mv;
 	bool axis_to_dpad;
 	u16 last_dpad[2];	/* indexed by ABS_X / ABS_Y slot */
@@ -388,8 +395,13 @@ static void g90_set_mux(struct g90_gamepad *g, unsigned int idx)
 	 */
 	gpiod_set_raw_value_cansleep(g90_mux_gpiod(g, 0), idx & 1);
 	gpiod_set_raw_value_cansleep(g90_mux_gpiod(g, 1), !!(idx & 2));
-	/* Let the analog mux and the sample-and-hold settle. */
-	usleep_range(50, 100);
+	/*
+	 * Let the analog mux and the sample-and-hold settle.  This must be a
+	 * busy delay: with CONFIG_HZ=100 and high-resolution timers disabled,
+	 * usleep_range(50, 100) sleeps a full jiffy (10 ms) per axis, turning
+	 * the 10 ms poll into a 50 ms one.
+	 */
+	udelay(50);
 }
 
 static void g90_report_dpad(struct g90_gamepad *g, struct input_dev *input,
@@ -453,26 +465,102 @@ static void g90_poll_axes(struct g90_gamepad *g, struct input_dev *input)
 /* keys                                                                */
 /* ------------------------------------------------------------------ */
 
-static void g90_poll_keys(struct g90_gamepad *g, struct input_dev *input)
+static void g90_key_work(struct work_struct *work)
 {
+	struct g90_key *key = container_of(work, struct g90_key, work.work);
+	struct g90_gamepad *g = key->g;
+	int pressed;
+
+	mutex_lock(&g->lock);
+	pressed = gpiod_get_value_cansleep(key->gpiod);
+	if (pressed < 0) {
+		mutex_unlock(&g->lock);
+		dev_err_ratelimited(g->dev, "failed to read key code %u: %d\n",
+				    key->code, pressed);
+		return;
+	}
+
+	if (!!pressed != key->state) {
+		key->state = !!pressed;
+		input_event(g->input, EV_KEY, key->code, key->state);
+		input_event(g->input, EV_SYN, SYN_REPORT, 0);
+	}
+	mutex_unlock(&g->lock);
+}
+
+static irqreturn_t g90_key_isr(int irq, void *data)
+{
+	struct g90_key *key = data;
+
+	/*
+	 * Defer the state sample until the line has been quiet for the
+	 * debounce interval.  Repeated edges keep pushing the work out, which
+	 * coalesces mechanical bounce into a single state check.
+	 */
+	mod_delayed_work(system_wq, &key->work,
+			 msecs_to_jiffies(key->g->debounce_ms));
+
+	return IRQ_HANDLED;
+}
+
+static void g90_keys_quiesce(void *data)
+{
+	struct g90_gamepad *g = data;
 	unsigned int i;
+
+	for (i = 0; i < g->nkeys; i++)
+		cancel_delayed_work_sync(&g->keys[i].work);
+}
+
+static int g90_probe_key_irqs(struct g90_gamepad *g)
+{
+	struct device *dev = g->dev;
+	unsigned int i;
+	int ret;
 
 	for (i = 0; i < g->nkeys; i++) {
 		struct g90_key *key = &g->keys[i];
-		bool pressed = gpiod_get_value_cansleep(key->gpiod);
 
-		if (pressed == key->state) {
-			key->stable = 0;
-			continue;
-		}
+		key->irq = gpiod_to_irq(key->gpiod);
+		if (key->irq < 0)
+			return dev_err_probe(dev, key->irq,
+					     "failed to get IRQ for key %u\n", i);
 
-		if (++key->stable < g->debounce)
-			continue;
-
-		key->state = pressed;
-		key->stable = 0;
-		input_event(input, EV_KEY, key->code, pressed);
+		ret = devm_request_irq(dev, key->irq, g90_key_isr,
+				       IRQF_TRIGGER_RISING |
+				       IRQF_TRIGGER_FALLING,
+				       "g90-gamepad", key);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to request IRQ for key %u\n",
+					     i);
 	}
+
+	return 0;
+}
+
+static void g90_sync_keys(struct g90_gamepad *g)
+{
+	unsigned int i;
+	bool changed = false;
+
+	mutex_lock(&g->lock);
+	for (i = 0; i < g->nkeys; i++) {
+		struct g90_key *key = &g->keys[i];
+		int pressed = gpiod_get_value_cansleep(key->gpiod);
+
+		if (pressed < 0)
+			continue;
+
+		if (!!pressed != key->state) {
+			key->state = !!pressed;
+			input_event(g->input, EV_KEY, key->code, key->state);
+			changed = true;
+		}
+	}
+	if (changed)
+		input_event(g->input, EV_SYN, SYN_REPORT, 0);
+	mutex_unlock(&g->lock);
 }
 
 static void g90_poll(struct input_dev *input)
@@ -480,7 +568,6 @@ static void g90_poll(struct input_dev *input)
 	struct g90_gamepad *g = input_get_drvdata(input);
 
 	mutex_lock(&g->lock);
-	g90_poll_keys(g, input);
 	g90_poll_axes(g, input);
 	input_event(input, EV_SYN, SYN_REPORT, 0);
 	mutex_unlock(&g->lock);
@@ -571,9 +658,11 @@ static int g90_probe_keys(struct g90_gamepad *g)
 			return dev_err_probe(dev, PTR_ERR(key->gpiod),
 					     "failed to get key %u\n", i);
 
+		key->g = g;
 		key->code = keycodes[i];
 		key->state = false;
-		key->stable = 0;
+		key->irq = -1;
+		INIT_DELAYED_WORK(&key->work, g90_key_work);
 	}
 
 	return 0;
@@ -665,18 +754,23 @@ static int g90_probe(struct platform_device *pdev)
 	if (!g->poll_ms)
 		g->poll_ms = G90_DEFAULT_POLL_MS;
 
-	if (device_property_read_u32(dev, "debounce-samples", &g->debounce)) {
-		u32 debounce_ms;
+	if (device_property_read_u32(dev, "debounce-ms", &g->debounce_ms)) {
+		u32 samples;
 
-		if (!device_property_read_u32(dev, "debounce-interval",
-					      &debounce_ms))
-			g->debounce = max(1U, (debounce_ms + g->poll_ms - 1) /
-					     g->poll_ms);
-		else
-			g->debounce = G90_DEFAULT_DEBOUNCE;
+		if (!device_property_read_u32(dev, "debounce-samples",
+					      &samples) && samples) {
+			if (samples > U32_MAX / g->poll_ms)
+				g->debounce_ms = G90_DEFAULT_DEBOUNCE_MS;
+			else
+				g->debounce_ms = samples * g->poll_ms;
+		} else if (device_property_read_u32(dev, "debounce-interval",
+						    &g->debounce_ms)) {
+			g->debounce_ms = G90_DEFAULT_DEBOUNCE_MS;
+		}
 	}
-	if (!g->debounce)
-		g->debounce = G90_DEFAULT_DEBOUNCE;
+	if (!g->debounce_ms)
+		g->debounce_ms = G90_DEFAULT_DEBOUNCE_MS;
+	g->debounce_ms = min(g->debounce_ms, G90_MAX_DEBOUNCE_MS);
 
 	ret = device_property_read_u32(dev, "g90,full-scale-mv", &g->full_mv);
 	if (ret &&
@@ -755,16 +849,58 @@ static int g90_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 				     "failed to register input device\n");
 
-	dev_info(dev, "%u keys, %u axes, poll %u ms, debounce %u\n",
-		 g->nkeys, G90_NUM_AXES, g->poll_ms, g->debounce);
+	/*
+	 * Register this after the input device so it runs (and cancels key
+	 * work) before input_unregister_device(), and before the IRQ devres
+	 * entries so those are freed first.
+	 */
+	ret = devm_add_action_or_reset(dev, g90_keys_quiesce, g);
+	if (ret)
+		return ret;
+
+	ret = g90_probe_key_irqs(g);
+	if (ret)
+		return ret;
+
+	g90_sync_keys(g);
+
+	dev_info(dev, "%u keys (IRQ), %u axes, poll %u ms, debounce %u ms\n",
+		 g->nkeys, G90_NUM_AXES, g->poll_ms, g->debounce_ms);
 
 	return 0;
+}
+
+static void g90_keys_suspend(struct g90_gamepad *g)
+{
+	unsigned int i;
+
+	for (i = 0; i < g->nkeys; i++) {
+		struct g90_key *key = &g->keys[i];
+
+		if (key->irq >= 0)
+			disable_irq(key->irq);
+		cancel_delayed_work_sync(&key->work);
+	}
+}
+
+static void g90_keys_resume(struct g90_gamepad *g)
+{
+	unsigned int i;
+
+	for (i = 0; i < g->nkeys; i++) {
+		struct g90_key *key = &g->keys[i];
+
+		if (key->irq >= 0)
+			enable_irq(key->irq);
+	}
+	g90_sync_keys(g);
 }
 
 static int g90_suspend(struct device *dev)
 {
 	struct g90_gamepad *g = dev_get_drvdata(dev);
 
+	g90_keys_suspend(g);
 	cancel_delayed_work_sync(&g->led_work);
 	flush_work(&g->mc.led_cdev.set_brightness_work);
 	gpiod_set_value_cansleep(g->led_gpio[0], 0);
@@ -777,6 +913,8 @@ static int g90_suspend(struct device *dev)
 static int g90_resume(struct device *dev)
 {
 	struct g90_gamepad *g = dev_get_drvdata(dev);
+
+	g90_keys_resume(g);
 
 	/* Preserve a user-requested LED off state via the standard LED class. */
 	if (!g->mc.led_cdev.brightness)

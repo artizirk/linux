@@ -67,8 +67,8 @@
 		green-gpios = <&gpio1 RK_PA7 GPIO_ACTIVE_HIGH>;
 		blue-gpios  = <&gpio3 RK_PC4 GPIO_ACTIVE_HIGH>;
 
-		poll-interval-ms = <20>;
-		debounce-samples = <2>;
+		poll-interval-ms = <10>;
+		debounce-ms = <10>;
 		g90,full-scale-mv = <3300>;
 
 		pinctrl-names = "default";
