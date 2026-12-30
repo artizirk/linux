@@ -105,6 +105,154 @@ err_out0:
 	return ret;
 }
 
+static int lima_gem_object_open(struct drm_gem_object *obj, struct drm_file *file);
+static void lima_gem_object_close(struct drm_gem_object *obj, struct drm_file *file);
+
+static void lima_gem_contig_free(struct drm_gem_object *obj)
+{
+	struct lima_bo *bo = to_lima_bo(obj);
+
+	if (!list_empty(&bo->va))
+		dev_err(obj->dev->dev, "lima contig bo free still has va\n");
+
+	if (bo->base.sgt) {
+		sg_free_table(bo->base.sgt);
+		kfree(bo->base.sgt);
+		bo->base.sgt = NULL;
+	}
+	if (bo->contig_vaddr) {
+		dma_free_wc(obj->dev->dev, obj->size, bo->contig_vaddr,
+			    bo->contig_dma);
+		bo->contig_vaddr = NULL;
+	}
+	drm_gem_object_release(obj);
+	mutex_destroy(&bo->lock);
+	kfree(bo);
+}
+
+static int lima_gem_contig_pin(struct drm_gem_object *obj)
+{
+	return 0;
+}
+
+static void lima_gem_contig_unpin(struct drm_gem_object *obj)
+{
+}
+
+static struct sg_table *lima_gem_contig_get_sg_table(struct drm_gem_object *obj)
+{
+	struct lima_bo *bo = to_lima_bo(obj);
+	struct sg_table *sgt;
+	int ret;
+
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+
+	ret = dma_get_sgtable(obj->dev->dev, sgt, bo->contig_vaddr,
+			      bo->contig_dma, obj->size);
+	if (ret) {
+		kfree(sgt);
+		return ERR_PTR(ret);
+	}
+
+	return sgt;
+}
+
+static int lima_gem_contig_vmap(struct drm_gem_object *obj, struct iosys_map *map)
+{
+	struct lima_bo *bo = to_lima_bo(obj);
+
+	iosys_map_set_vaddr(map, bo->contig_vaddr);
+	return 0;
+}
+
+static void lima_gem_contig_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
+{
+}
+
+static int lima_gem_contig_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
+{
+	struct lima_bo *bo = to_lima_bo(obj);
+
+	vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
+	return dma_mmap_wc(obj->dev->dev, vma, bo->contig_vaddr,
+			   bo->contig_dma, obj->size);
+}
+
+static const struct vm_operations_struct lima_gem_contig_vm_ops = {
+	.open = drm_gem_vm_open,
+	.close = drm_gem_vm_close,
+};
+
+static const struct drm_gem_object_funcs lima_gem_contig_funcs = {
+	.free = lima_gem_contig_free,
+	.open = lima_gem_object_open,
+	.close = lima_gem_object_close,
+	.pin = lima_gem_contig_pin,
+	.unpin = lima_gem_contig_unpin,
+	.get_sg_table = lima_gem_contig_get_sg_table,
+	.vmap = lima_gem_contig_vmap,
+	.vunmap = lima_gem_contig_vunmap,
+	.mmap = lima_gem_contig_mmap,
+	.vm_ops = &lima_gem_contig_vm_ops,
+};
+
+static int lima_gem_create_contig(struct drm_device *dev, struct drm_file *file,
+				  u32 size, u32 *handle)
+{
+	struct lima_bo *bo;
+	struct drm_gem_object *obj;
+	size_t aligned_size = PAGE_ALIGN(size);
+	int err;
+
+	if (!aligned_size)
+		return -EINVAL;
+
+	bo = kzalloc_obj(*bo);
+	if (!bo)
+		return -ENOMEM;
+
+	mutex_init(&bo->lock);
+	INIT_LIST_HEAD(&bo->va);
+	bo->is_contig = true;
+
+	obj = &bo->base.base;
+	obj->funcs = &lima_gem_contig_funcs;
+	drm_gem_private_object_init(dev, obj, aligned_size);
+
+	bo->contig_vaddr = dma_alloc_wc(dev->dev, aligned_size, &bo->contig_dma,
+					GFP_KERNEL | __GFP_NOWARN);
+	if (!bo->contig_vaddr) {
+		drm_gem_object_release(obj);
+		mutex_destroy(&bo->lock);
+		kfree(bo);
+		return -ENOMEM;
+	}
+
+	bo->base.sgt = kzalloc(sizeof(*bo->base.sgt), GFP_KERNEL);
+	if (!bo->base.sgt) {
+		err = -ENOMEM;
+		goto err_put;
+	}
+
+	err = dma_get_sgtable(dev->dev, bo->base.sgt, bo->contig_vaddr,
+			      bo->contig_dma, aligned_size);
+	if (err) {
+		kfree(bo->base.sgt);
+		bo->base.sgt = NULL;
+		goto err_put;
+	}
+	sg_dma_address(bo->base.sgt->sgl) = bo->contig_dma;
+	sg_dma_len(bo->base.sgt->sgl) = aligned_size;
+
+	err = drm_gem_handle_create(file, obj, handle);
+
+err_put:
+	drm_gem_object_put(obj);
+	return err;
+}
+
 int lima_gem_create_handle(struct drm_device *dev, struct drm_file *file,
 			   u32 size, u32 flags, u32 *handle)
 {
@@ -114,6 +262,15 @@ int lima_gem_create_handle(struct drm_device *dev, struct drm_file *file,
 	struct drm_gem_object *obj;
 	struct lima_bo *bo;
 	bool is_heap = flags & LIMA_BO_FLAG_HEAP;
+
+	if (flags & LIMA_BO_FLAG_CONTIG) {
+		err = lima_gem_create_contig(dev, file, size, handle);
+		if (!err)
+			return 0;
+		/* Fall back to shmem if CMA is exhausted */
+		if (err != -ENOMEM)
+			return err;
+	}
 
 	shmem = drm_gem_shmem_create(dev, size);
 	if (IS_ERR(shmem))

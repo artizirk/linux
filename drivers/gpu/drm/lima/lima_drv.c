@@ -83,7 +83,10 @@ static int lima_ioctl_gem_create(struct drm_device *dev, void *data, struct drm_
 	if (args->pad)
 		return -EINVAL;
 
-	if (args->flags & ~(LIMA_BO_FLAG_HEAP))
+	if (args->flags & ~(LIMA_BO_FLAG_HEAP | LIMA_BO_FLAG_CONTIG))
+		return -EINVAL;
+
+	if ((args->flags & LIMA_BO_FLAG_HEAP) && (args->flags & LIMA_BO_FLAG_CONTIG))
 		return -EINVAL;
 
 	if (args->size == 0)

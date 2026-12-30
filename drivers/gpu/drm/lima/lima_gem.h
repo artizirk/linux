@@ -16,6 +16,10 @@ struct lima_bo {
 	struct list_head va;
 
 	size_t heap_size;
+
+	bool is_contig;
+	void *contig_vaddr;
+	dma_addr_t contig_dma;
 };
 
 static inline struct lima_bo *

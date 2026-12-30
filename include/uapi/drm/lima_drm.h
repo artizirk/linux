@@ -37,7 +37,12 @@ struct drm_lima_get_param {
  * due to lack of heap memory. size field of heap buffer is an up bound of
  * the backup memory which can be set to a fairly large value.
  */
-#define LIMA_BO_FLAG_HEAP  (1 << 0)
+#define LIMA_BO_FLAG_HEAP    (1 << 0)
+/*
+ * contiguous CMA-backed buffer for zero-copy display scanout on SoCs
+ * whose display controller lacks an IOMMU (e.g. RK3128 VOP).
+ */
+#define LIMA_BO_FLAG_CONTIG  (1 << 1)
 
 /**
  * create a buffer for used by GPU
