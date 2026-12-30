@@ -193,12 +193,12 @@ static void __g90_led_set_mode_locked(struct g90_gamepad *g, unsigned int mode)
 	g->led_mode = mode;
 
 	if (mode == ARRAY_SIZE(g90_led_colors)) {	/* "loop" */
-		g->led_step = 0;
-		if (!g->led_work_armed) {
-			g->led_work_armed = true;
-			schedule_delayed_work(&g->led_work,
-					      msecs_to_jiffies(G90_LED_LOOP_MS));
-		}
+		/* Start the loop with the first lit colour immediately. */
+		g->led_step = 1;
+		__g90_led_show_color(g, g->led_step);
+		g->led_work_armed = true;
+		mod_delayed_work(system_wq, &g->led_work,
+				 msecs_to_jiffies(G90_LED_LOOP_MS));
 		return;
 	}
 
