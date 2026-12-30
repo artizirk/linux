@@ -553,6 +553,7 @@ void lima_sched_pipe_task_done(struct lima_sched_pipe *pipe)
 		else
 			drm_sched_fault(&pipe->base);
 	} else {
+		trace_lima_task_done(task);
 		pipe->task_fini(pipe);
 		dma_fence_signal(task->fence);
 

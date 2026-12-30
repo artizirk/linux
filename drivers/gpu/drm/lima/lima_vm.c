@@ -3,6 +3,8 @@
 
 #include <linux/slab.h>
 #include <linux/dma-mapping.h>
+#include <linux/rcupdate.h>
+#include <linux/atomic.h>
 
 #include "lima_device.h"
 #include "lima_vm.h"
@@ -11,7 +13,8 @@
 
 struct lima_bo_va {
 	struct list_head list;
-	unsigned int ref_count;
+	struct rcu_head rcu;
+	atomic_t ref_count;
 
 	struct drm_mm_node node;
 
@@ -94,19 +97,37 @@ int lima_vm_bo_add(struct lima_vm *vm, struct lima_bo *bo, bool create)
 	struct sg_dma_page_iter sg_iter;
 	int offset = 0, err;
 
+	if (!create) {
+		rcu_read_lock();
+		list_for_each_entry_rcu(bo_va, &bo->va, list) {
+			if (bo_va->vm == vm) {
+				if (atomic_inc_not_zero(&bo_va->ref_count)) {
+					rcu_read_unlock();
+					return 0;
+				}
+				break;
+			}
+		}
+		rcu_read_unlock();
+
+		/* Slow path: recheck under bo->lock against concurrent add/del */
+		mutex_lock(&bo->lock);
+		bo_va = lima_vm_bo_find(vm, bo);
+		if (bo_va && atomic_inc_not_zero(&bo_va->ref_count)) {
+			mutex_unlock(&bo->lock);
+			return 0;
+		}
+		mutex_unlock(&bo->lock);
+		return -ENOENT;
+	}
+
 	mutex_lock(&bo->lock);
 
 	bo_va = lima_vm_bo_find(vm, bo);
 	if (bo_va) {
-		bo_va->ref_count++;
+		atomic_inc(&bo_va->ref_count);
 		mutex_unlock(&bo->lock);
 		return 0;
-	}
-
-	/* should not create new bo_va if not asked by caller */
-	if (!create) {
-		mutex_unlock(&bo->lock);
-		return -ENOENT;
 	}
 
 	bo_va = kzalloc_obj(*bo_va);
@@ -116,7 +137,7 @@ int lima_vm_bo_add(struct lima_vm *vm, struct lima_bo *bo, bool create)
 	}
 
 	bo_va->vm = vm;
-	bo_va->ref_count = 1;
+	atomic_set(&bo_va->ref_count, 1);
 
 	mutex_lock(&vm->lock);
 
@@ -135,7 +156,7 @@ int lima_vm_bo_add(struct lima_vm *vm, struct lima_bo *bo, bool create)
 
 	mutex_unlock(&vm->lock);
 
-	list_add_tail(&bo_va->list, &bo->va);
+	list_add_tail_rcu(&bo_va->list, &bo->va);
 
 	mutex_unlock(&bo->lock);
 	return 0;
@@ -157,10 +178,25 @@ void lima_vm_bo_del(struct lima_vm *vm, struct lima_bo *bo)
 	struct lima_bo_va *bo_va;
 	u32 size;
 
+	rcu_read_lock();
+	list_for_each_entry_rcu(bo_va, &bo->va, list) {
+		if (bo_va->vm == vm) {
+			int old = atomic_read(&bo_va->ref_count);
+			while (old > 1) {
+				if (atomic_try_cmpxchg(&bo_va->ref_count, &old, old - 1)) {
+					rcu_read_unlock();
+					return;
+				}
+			}
+			break;
+		}
+	}
+	rcu_read_unlock();
+
 	mutex_lock(&bo->lock);
 
 	bo_va = lima_vm_bo_find(vm, bo);
-	if (--bo_va->ref_count > 0) {
+	if (!bo_va || !atomic_dec_and_test(&bo_va->ref_count)) {
 		mutex_unlock(&bo->lock);
 		return;
 	}
@@ -175,11 +211,11 @@ void lima_vm_bo_del(struct lima_vm *vm, struct lima_bo *bo)
 
 	mutex_unlock(&vm->lock);
 
-	list_del(&bo_va->list);
+	list_del_rcu(&bo_va->list);
 
 	mutex_unlock(&bo->lock);
 
-	kfree(bo_va);
+	kfree_rcu(bo_va, rcu);
 }
 
 u32 lima_vm_get_va(struct lima_vm *vm, struct lima_bo *bo)

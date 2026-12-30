@@ -40,6 +40,11 @@ DEFINE_EVENT(lima_task, lima_task_run,
 	     TP_ARGS(task)
 );
 
+DEFINE_EVENT(lima_task, lima_task_done,
+	     TP_PROTO(struct lima_sched_task *task),
+	     TP_ARGS(task)
+);
+
 #endif
 
 /* This part must be outside protection */

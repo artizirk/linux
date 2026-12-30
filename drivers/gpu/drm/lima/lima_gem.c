@@ -453,7 +453,7 @@ static int lima_gem_add_deps(struct drm_file *file, struct lima_submit *submit)
 
 int lima_gem_submit(struct drm_file *file, struct lima_submit *submit)
 {
-	int i, err = 0;
+	int i, err = 0, nr_looked_up = 0, nr_vm_added = 0;
 	struct ww_acquire_ctx ctx;
 	struct lima_drm_priv *priv = to_lima_drm_priv(file);
 	struct lima_vm *vm = priv->vm;
@@ -467,28 +467,34 @@ int lima_gem_submit(struct drm_file *file, struct lima_submit *submit)
 			return -ENOENT;
 	}
 
+	spin_lock(&file->table_lock);
 	for (i = 0; i < submit->nr_bos; i++) {
 		struct drm_gem_object *obj;
-		struct lima_bo *bo;
 
-		obj = drm_gem_object_lookup(file, submit->bos[i].handle);
+		if (i && (i & 63) == 0) {
+			spin_unlock(&file->table_lock);
+			spin_lock(&file->table_lock);
+		}
+		obj = idr_find(&file->object_idr, submit->bos[i].handle);
 		if (!obj) {
+			spin_unlock(&file->table_lock);
 			err = -ENOENT;
 			goto err_out0;
 		}
+		drm_gem_object_get(obj);
+		bos[i] = to_lima_bo(obj);
+		nr_looked_up = i + 1;
+	}
+	spin_unlock(&file->table_lock);
 
-		bo = to_lima_bo(obj);
-
+	for (i = 0; i < submit->nr_bos; i++) {
 		/* increase refcnt of gpu va map to prevent unmapped when executing,
 		 * will be decreased when task done
 		 */
-		err = lima_vm_bo_add(vm, bo, false);
-		if (err) {
-			drm_gem_object_put(obj);
+		err = lima_vm_bo_add(vm, bos[i], false);
+		if (err)
 			goto err_out0;
-		}
-
-		bos[i] = bo;
+		nr_vm_added = i + 1;
 	}
 
 	err = drm_gem_lock_reservations((struct drm_gem_object **)bos,
@@ -544,12 +550,10 @@ err_out1:
 	drm_gem_unlock_reservations((struct drm_gem_object **)bos,
 				    submit->nr_bos, &ctx);
 err_out0:
-	for (i = 0; i < submit->nr_bos; i++) {
-		if (!bos[i])
-			break;
+	for (i = 0; i < nr_vm_added; i++)
 		lima_vm_bo_del(vm, bos[i]);
+	for (i = 0; i < nr_looked_up; i++)
 		drm_gem_object_put(&bos[i]->base.base);
-	}
 	if (out_sync)
 		drm_syncobj_put(out_sync);
 	return err;
