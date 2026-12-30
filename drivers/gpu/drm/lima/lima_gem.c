@@ -451,33 +451,20 @@ static int lima_gem_add_deps(struct drm_file *file, struct lima_submit *submit)
 	return 0;
 }
 
-#define LIMA_SUBMIT_LOCK_STACK 64
-
 int lima_gem_submit(struct drm_file *file, struct lima_submit *submit)
 {
-	int i, err = 0, nr_looked_up = 0, nr_vm_added = 0, nr_locked = 0;
+	int i, err = 0, nr_looked_up = 0, nr_vm_added = 0;
 	struct ww_acquire_ctx ctx;
 	struct lima_drm_priv *priv = to_lima_drm_priv(file);
 	struct lima_vm *vm = priv->vm;
 	struct drm_syncobj *out_sync = NULL;
 	struct dma_fence *fence;
 	struct lima_bo **bos = submit->lbos;
-	struct drm_gem_object *lock_stack[LIMA_SUBMIT_LOCK_STACK];
-	struct drm_gem_object **lock_objs = lock_stack;
-
-	if (submit->nr_bos > LIMA_SUBMIT_LOCK_STACK) {
-		lock_objs = kmalloc_array(submit->nr_bos, sizeof(*lock_objs),
-					  GFP_KERNEL);
-		if (!lock_objs)
-			return -ENOMEM;
-	}
 
 	if (submit->out_sync) {
 		out_sync = drm_syncobj_find(file, submit->out_sync);
-		if (!out_sync) {
-			err = -ENOENT;
-			goto err_free;
-		}
+		if (!out_sync)
+			return -ENOENT;
 	}
 
 	spin_lock(&file->table_lock);
@@ -501,11 +488,6 @@ int lima_gem_submit(struct drm_file *file, struct lima_submit *submit)
 	spin_unlock(&file->table_lock);
 
 	for (i = 0; i < submit->nr_bos; i++) {
-		if (!(submit->bos[i].flags & LIMA_SUBMIT_BO_NO_FENCE))
-			lock_objs[nr_locked++] = &bos[i]->base.base;
-	}
-
-	for (i = 0; i < submit->nr_bos; i++) {
 		/* increase refcnt of gpu va map to prevent unmapped when executing,
 		 * will be decreased when task done
 		 */
@@ -515,11 +497,10 @@ int lima_gem_submit(struct drm_file *file, struct lima_submit *submit)
 		nr_vm_added = i + 1;
 	}
 
-	if (nr_locked) {
-		err = drm_gem_lock_reservations(lock_objs, nr_locked, &ctx);
-		if (err)
-			goto err_out0;
-	}
+	err = drm_gem_lock_reservations((struct drm_gem_object **)bos,
+					submit->nr_bos, &ctx);
+	if (err)
+		goto err_out0;
 
 	err = lima_sched_task_init(
 		submit->task, submit->ctx->context + submit->pipe,
@@ -532,8 +513,6 @@ int lima_gem_submit(struct drm_file *file, struct lima_submit *submit)
 		goto err_out2;
 
 	for (i = 0; i < submit->nr_bos; i++) {
-		if (submit->bos[i].flags & LIMA_SUBMIT_BO_NO_FENCE)
-			continue;
 		err = lima_gem_sync_bo(
 			submit->task, bos[i],
 			submit->bos[i].flags & LIMA_SUBMIT_BO_WRITE,
@@ -545,15 +524,13 @@ int lima_gem_submit(struct drm_file *file, struct lima_submit *submit)
 	fence = lima_sched_context_queue_task(submit->task);
 
 	for (i = 0; i < submit->nr_bos; i++) {
-		if (submit->bos[i].flags & LIMA_SUBMIT_BO_NO_FENCE)
-			continue;
 		dma_resv_add_fence(lima_bo_resv(bos[i]), fence,
 				   submit->bos[i].flags & LIMA_SUBMIT_BO_WRITE ?
 				   DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ);
 	}
 
-	if (nr_locked)
-		drm_gem_unlock_reservations(lock_objs, nr_locked, &ctx);
+	drm_gem_unlock_reservations((struct drm_gem_object **)bos,
+				    submit->nr_bos, &ctx);
 
 	for (i = 0; i < submit->nr_bos; i++)
 		drm_gem_object_put(&bos[i]->base.base);
@@ -564,16 +541,14 @@ int lima_gem_submit(struct drm_file *file, struct lima_submit *submit)
 	}
 
 	dma_fence_put(fence);
-	if (lock_objs != lock_stack)
-		kfree(lock_objs);
 
 	return 0;
 
 err_out2:
 	lima_sched_task_fini(submit->task);
 err_out1:
-	if (nr_locked)
-		drm_gem_unlock_reservations(lock_objs, nr_locked, &ctx);
+	drm_gem_unlock_reservations((struct drm_gem_object **)bos,
+				    submit->nr_bos, &ctx);
 err_out0:
 	for (i = 0; i < nr_vm_added; i++)
 		lima_vm_bo_del(vm, bos[i]);
@@ -581,9 +556,6 @@ err_out0:
 		drm_gem_object_put(&bos[i]->base.base);
 	if (out_sync)
 		drm_syncobj_put(out_sync);
-err_free:
-	if (lock_objs != lock_stack)
-		kfree(lock_objs);
 	return err;
 }
 

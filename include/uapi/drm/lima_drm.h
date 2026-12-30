@@ -65,8 +65,6 @@ struct drm_lima_gem_info {
 
 #define LIMA_SUBMIT_BO_READ   0x01
 #define LIMA_SUBMIT_BO_WRITE  0x02
-/* BO is immutable (never written by GPU); skip dma_resv locking/fences */
-#define LIMA_SUBMIT_BO_NO_FENCE 0x04
 
 /* buffer information used by one task */
 struct drm_lima_gem_submit_bo {
