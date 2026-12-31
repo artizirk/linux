@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
+#include <linux/gpio/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/interrupt.h>
 #include "sv6160.h"
@@ -295,12 +296,30 @@ static DEFINE_SIMPLE_DEV_PM_OPS(sv6160_pm_ops, sv6160_pm_suspend, sv6160_pm_resu
 void sv6160_register_gpio_irq(struct sv6160_softc *sc)
 {
 	struct device_node *np = sc->func->dev.of_node;
+	struct gpio_desc *wake_gpio;
+	unsigned long irq_flags = IRQF_ONESHOT;
 	int ret;
+
+	/* Ensure the host-wake pin is explicitly configured as an input before
+	 * requesting the IRQ: early boot firmware can leave the pin (e.g.
+	 * RK3128 GPIO3_C1 / pmic-sleep) set as an output, which causes
+	 * gpiochip_lock_as_irq() to fail with -EIO. */
+	wake_gpio = devm_gpiod_get_optional(&sc->func->dev, "host-wake",
+					    GPIOD_IN);
+	if (IS_ERR(wake_gpio)) {
+		dev_warn(&sc->func->dev, "host-wake GPIO request failed: %ld\n",
+			 PTR_ERR(wake_gpio));
+		wake_gpio = NULL;
+	}
 
 	if (np) {
 		sc->host_wake_irq = of_irq_get_byname(np, "host-wake");
 		if (sc->host_wake_irq <= 0)
 			sc->host_wake_irq = of_irq_get(np, 0);
+	}
+	if (sc->host_wake_irq <= 0 && wake_gpio) {
+		sc->host_wake_irq = gpiod_to_irq(wake_gpio);
+		irq_flags |= IRQF_TRIGGER_HIGH;
 	}
 	if (sc->host_wake_irq <= 0)
 		return;
@@ -312,7 +331,7 @@ void sv6160_register_gpio_irq(struct sv6160_softc *sc)
 	 * enable_irq_wake() below and kept the thread draining a suspended host. */
 	ret = devm_request_threaded_irq(&sc->func->dev, sc->host_wake_irq,
 					NULL, sv6160_gpio_irq_thread,
-					IRQF_ONESHOT, "sv6160", sc);
+					irq_flags, "sv6160", sc);
 	if (ret) {
 		dev_warn(&sc->func->dev, "GPIO IRQ %d failed: %d\n",
 			 sc->host_wake_irq, ret);

@@ -321,6 +321,9 @@
 	wifi: wifi@1 {
 		compatible = "seekwave,sv6160";
 		reg = <1>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wifi_host_wake_pin>;
+		host-wake-gpios = <&gpio3 RK_PC1 GPIO_ACTIVE_HIGH>;
 		interrupt-parent = <&gpio3>;
 		interrupts = <RK_PC1 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-names = "host-wake";
@@ -519,6 +522,10 @@
 	};
 
 	wifi {
+		wifi_host_wake_pin: wifi-host-wake-pin {
+			rockchip,pins = <3 RK_PC1 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
 		wifi_pwrseq_pins: wifi-pwrseq-pins {
 			rockchip,pins = <0 RK_PA0 RK_FUNC_GPIO &pcfg_pull_none>,
 					<2 RK_PC5 RK_FUNC_GPIO &pcfg_pull_none>;
