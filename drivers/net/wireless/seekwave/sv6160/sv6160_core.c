@@ -359,9 +359,13 @@ MODULE_PARM_DESC(amsdu, "Allow mac80211 to build A-MSDUs: 0=off (default), 1=on"
  * It also removes the reason to call ieee80211_stop_queues(): a pull-model
  * driver simply stops pulling.  Measured on the push path, one AC running out of
  * descriptors stopped EVERY queue 731 times in 2645 frames of bulk. */
-static int mod_txq;
+static int mod_txq = 1;
 module_param_named(txq, mod_txq, int, 0644);
-MODULE_PARM_DESC(txq, "Pull from mac80211 TX queues instead of the push shim: 0=off (default), 1=on");
+MODULE_PARM_DESC(txq, "Pull from mac80211 TX queues instead of the push shim: 0=off, 1=on (default)");
+
+static int mod_rx_settle_us = 100;
+module_param_named(rx_settle_us, mod_rx_settle_us, int, 0644);
+MODULE_PARM_DESC(rx_settle_us, "Pre-read settle delay on RX chain link 0 in us (default 100, 0=off)");
 /* Program RX BlockAck sessions to the firmware (what the vendor does).  Kept
  * switchable because the halt that follows the first aggregated RX batch
  * appears right after this command goes out, and A/B is the only way to say
@@ -3834,6 +3838,7 @@ static u16 sv6160_rx_next_len(const u8 *buf, size_t len)
 void sv6160_rx_drain(struct sv6160_softc *sc)
 {
 	struct sk_buff *skb;
+	struct sk_buff_head rx_list;
 	struct rpu_msg_hdr *hdr;
 	u16 pkt_len;
 	u8 lo, hi;
@@ -3842,6 +3847,8 @@ void sv6160_rx_drain(struct sv6160_softc *sc)
 	 * notify doorbell -- see clear_and_done. */
 	bool chain_done = false;
 	ktime_t t_enter, t_locked;
+
+	__skb_queue_head_init(&rx_list);
 
 	/* Only read when the host-wake IRQ (or an explicit init trigger) has
 	 * signalled data availability — never speculatively.  Re-check and
@@ -3963,8 +3970,9 @@ void sv6160_rx_drain(struct sv6160_softc *sc)
 			 * out (-110) and hard-wedges the DW MMC bus.  A brief settle
 			 * on the first packet (chained packets are already resident)
 			 * gives the DMA the head-start the vendor gets for free. */
-			if (chain == 0)
-				usleep_range(600, 900);
+			if (chain == 0 && mod_rx_settle_us > 0)
+				usleep_range(mod_rx_settle_us,
+					     mod_rx_settle_us + 50);
 
 			/* Read into the persistent buffer, never into a freshly
 			 * allocated skb.
@@ -4044,7 +4052,7 @@ void sv6160_rx_drain(struct sv6160_softc *sc)
 				skb_put_data(skb, rxbuf, pkt_len);
 				hdr = (struct rpu_msg_hdr *)skb->data;
 				hdr->length = cpu_to_le32(raw_len & 0x0000FFFF);
-				sv6160_rpu_process_event(sc, skb, false);
+				__skb_queue_tail(&rx_list, skb);
 				sc->rxs_pkts++;
 				sc->last_activity = jiffies;
 			}
@@ -4158,6 +4166,12 @@ clear_and_done:
 	sdio_release_host(sc->func);
 	WRITE_ONCE(sc->lock_owner, NULL);
 	mutex_unlock(&sc->lock);
+
+	/* Deliver queued RX/TX_DONE/control events AFTER releasing the SDIO
+	 * host and sc->lock so mac80211/TCP processing does not stall TX
+	 * writes on the bus. */
+	while ((skb = __skb_dequeue(&rx_list)) != NULL)
+		sv6160_rpu_process_event(sc, skb, false);
 
 	/* No manual enable_irq: the threaded OOB IRQ is IRQF_ONESHOT (the kernel
 	 * unmasks the level line when this thread returns), and the SDIO in-band
@@ -5314,6 +5328,8 @@ static void sv6160_tx_fill_rates(struct sv6160_softc *sc,
 			/* HT: the rate byte carries the MCS index itself. */
 			nss = txrate->idx / 8 + 1;
 			tx_cmd->rate_flags[i] |= ENABLE_11N_FORMAT;
+			if (txrate->flags & IEEE80211_TX_RC_SHORT_GI)
+				tx_cmd->rate_flags[i] |= ENABLE_SGI;
 			tx_cmd->rate[i] = MARK_RATE_AS_MCS | txrate->idx;
 		} else {
 			if (txrate->idx >= band->n_bitrates)
@@ -5775,7 +5791,8 @@ static int sv6160_txq_refill(struct sv6160_softc *sc)
 		 * i.e. 7.25 MB/s per byte written in small pieces against
 		 * 1.19 MB/s in large ones.  Feeding this chip little and often
 		 * beats feeding it in bulk. */
-		int budget = sv6160_tx_free_descs(sc, fw_queue);
+		int batch = clamp(mod_tx_batch, 1, SV6160_TX_BATCH_MAX);
+		int budget = sv6160_tx_free_descs(sc, fw_queue) * batch;
 
 		while (budget-- > 0) {
 			struct ieee80211_txq *txq;
