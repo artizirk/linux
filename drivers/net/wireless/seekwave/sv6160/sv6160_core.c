@@ -374,6 +374,10 @@ MODULE_PARM_DESC(tx_prot, "Override TX protection: 0=mac80211 default, 1=RTS/CTS
 static bool mod_tx_sgi = true;
 module_param_named(tx_sgi, mod_tx_sgi, bool, 0644);
 MODULE_PARM_DESC(tx_sgi, "Pass ENABLE_SGI on HT TX rates (default Y)");
+
+static int mod_fw_opt = 3;
+module_param_named(fw_opt, mod_fw_opt, int, 0644);
+MODULE_PARM_DESC(fw_opt, "In-memory ssv6160-fw.bin perf patches bitmask: 1=RX_SERIAS thresh 1/2, 2=async TX DAT0 release (default 3)");
 /* Program RX BlockAck sessions to the firmware (what the vendor does).  Kept
  * switchable because the halt that follows the first aggregated RX batch
  * appears right after this command goes out, and A/B is the only way to say
@@ -3667,6 +3671,8 @@ int sv6160_boot_firmware(struct sv6160_softc *sc)
 {
 	const struct firmware *fw, *patch;
 	struct sv6160_start_cmd start_cmd;
+	u8 *fw_copy = NULL;
+	const u8 *fw_data;
 	size_t offset, chunk;
 	int ret;
 
@@ -3677,17 +3683,42 @@ int sv6160_boot_firmware(struct sv6160_softc *sc)
 	}
 	dev_info(sc->dev, "Firmware %s: %zu bytes\n", SV6160_FW_NAME, fw->size);
 
+	fw_data = fw->data;
+	if (mod_fw_opt && fw->size > 0x027bc) {
+		fw_copy = kmemdup(fw->data, fw->size, GFP_KERNEL);
+		if (fw_copy) {
+			if ((mod_fw_opt & 1) &&
+			    fw_copy[0x02180] == 0x8d && fw_copy[0x02181] == 0x47 &&
+			    fw_copy[0x02388] == 0x91 && fw_copy[0x02389] == 0x47) {
+				fw_copy[0x02180] = 0x85; /* c.li a5, 1 */
+				fw_copy[0x02388] = 0x89; /* c.li a5, 2 */
+				dev_info(sc->dev, "fw_opt: patched RX_SERIAS threshold (3->1, 4->2)\n");
+			}
+			if ((mod_fw_opt & 2) &&
+			    fw_copy[0x027b8] == 0x63 && fw_copy[0x027b9] == 0x92 &&
+			    fw_copy[0x027ba] == 0x07 && fw_copy[0x027bb] == 0x26) {
+				/* bne a5,zero,+0x264 -> beq zero,zero,+0x264 */
+				fw_copy[0x027b9] = 0x02;
+				fw_copy[0x027ba] = 0x00;
+				dev_info(sc->dev, "fw_opt: patched pkt_dispatch async TX enqueue\n");
+			}
+			fw_data = fw_copy;
+		}
+	}
+
 	offset = 0;
 	while (offset < fw->size) {
 		chunk = min_t(size_t, fw->size - offset, SV6160_MAX_BLOCK_SIZE);
 		ret = sv6160_sdio_write_data(sc, offset,
-					     (void *)(fw->data + offset), chunk);
+					     (void *)(fw_data + offset), chunk);
 		if (ret) {
 			dev_err(sc->dev, "FW upload failed at %zu: %d\n", offset, ret);
+			kfree(fw_copy);
 			goto out_fw;
 		}
 		offset += chunk;
 	}
+	kfree(fw_copy);
 	dev_info(sc->dev, "Firmware uploaded: %zu bytes\n", offset);
 
 	start_cmd.id     = cpu_to_le32(SDIO_START_CMD_MAGIC);
