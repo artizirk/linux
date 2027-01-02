@@ -30,6 +30,7 @@
 #define RK30_TABLE_SIZE		28
 #define RK30_CURVE_POINTS	11
 #define RK30_POLL_INTERVAL	msecs_to_jiffies(5000)
+#define RK30_LOW_BATTERY_PCT	15
 
 struct rk30_adc_battery {
 	struct device *dev;
@@ -149,10 +150,18 @@ static void rk30_battery_update(struct rk30_adc_battery *bat)
 	}
 	mutex_unlock(&bat->lock);
 
+	/*
+	 * On the G90 PCB the primary red charge indicator is hardware-wired to
+	 * the charger IC.  The two GPIO-controlled LEDs are active-high status
+	 * indicators: blue (GPIO2_D3) stays on during normal operation and the
+	 * secondary red LED (GPIO2_D2) warns when battery capacity is low.
+	 */
 	if (bat->led_red)
-		gpiod_set_value_cansleep(bat->led_red, charging && capacity < 100);
+		gpiod_set_value_cansleep(bat->led_red,
+					 capacity < RK30_LOW_BATTERY_PCT);
 	if (bat->led_blue)
-		gpiod_set_value_cansleep(bat->led_blue, charging && capacity >= 100);
+		gpiod_set_value_cansleep(bat->led_blue,
+					 capacity >= RK30_LOW_BATTERY_PCT);
 
 	if (changed && bat->psy)
 		power_supply_changed(bat->psy);
@@ -311,7 +320,7 @@ static int rk30_adc_battery_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(bat->led_red),
 				     "failed to get charger red LED GPIO\n");
 
-	bat->led_blue = devm_gpiod_get_optional(dev, "charger-blue", GPIOD_OUT_LOW);
+	bat->led_blue = devm_gpiod_get_optional(dev, "charger-blue", GPIOD_OUT_HIGH);
 	if (IS_ERR(bat->led_blue))
 		return dev_err_probe(dev, PTR_ERR(bat->led_blue),
 				     "failed to get charger blue LED GPIO\n");
