@@ -26,29 +26,6 @@
 		stdout-path = &uart1;
 	};
 
-	/*
-	 * The stock Rockchip TOS (loaded by the SD-card miniloader chain)
-	 * provides PSCI 1.0, including CPU_ON.  Without this node the kernel
-	 * falls back to the bootrom SRAM SMP handshake, which does not bring
-	 * up the secondary CPUs once TOS is resident.
-	 */
-	psci {
-		compatible = "arm,psci-1.0";
-		method = "smc";
-	};
-
-	reserved-memory {
-		#address-cells = <1>;
-		#size-cells = <1>;
-		ranges;
-
-		/* TEE_RAM + TA_RAM + SHMEM used by the stock TOS. */
-		tee@68400000 {
-			reg = <0x68400000 0x300000>;
-			no-map;
-		};
-	};
-
 	memory@60000000 {
 		device_type = "memory";
 		/* Placeholder; U-Boot fixes this up from the DDR size. */
