@@ -366,6 +366,14 @@ MODULE_PARM_DESC(txq, "Pull from mac80211 TX queues instead of the push shim: 0=
 static int mod_rx_settle_us = 100;
 module_param_named(rx_settle_us, mod_rx_settle_us, int, 0644);
 MODULE_PARM_DESC(rx_settle_us, "Pre-read settle delay on RX chain link 0 in us (default 100, 0=off)");
+
+static int mod_tx_prot;
+module_param_named(tx_prot, mod_tx_prot, int, 0644);
+MODULE_PARM_DESC(tx_prot, "Override TX protection: 0=mac80211 default, 1=RTS/CTS, 2=CTS-to-self");
+
+static bool mod_tx_sgi = true;
+module_param_named(tx_sgi, mod_tx_sgi, bool, 0644);
+MODULE_PARM_DESC(tx_sgi, "Pass ENABLE_SGI on HT TX rates (default Y)");
 /* Program RX BlockAck sessions to the firmware (what the vendor does).  Kept
  * switchable because the halt that follows the first aggregated RX batch
  * appears right after this command goes out, and A/B is the only way to say
@@ -5328,7 +5336,7 @@ static void sv6160_tx_fill_rates(struct sv6160_softc *sc,
 			/* HT: the rate byte carries the MCS index itself. */
 			nss = txrate->idx / 8 + 1;
 			tx_cmd->rate_flags[i] |= ENABLE_11N_FORMAT;
-			if (txrate->flags & IEEE80211_TX_RC_SHORT_GI)
+			if (mod_tx_sgi && (txrate->flags & IEEE80211_TX_RC_SHORT_GI))
 				tx_cmd->rate_flags[i] |= ENABLE_SGI;
 			tx_cmd->rate[i] = MARK_RATE_AS_MCS | txrate->idx;
 		} else {
@@ -5344,7 +5352,11 @@ static void sv6160_tx_fill_rates(struct sv6160_softc *sc,
 			(txrate->flags & IEEE80211_TX_RC_USE_SHORT_PREAMBLE) ?
 			USE_SHORT_PREAMBLE : DONT_USE_SHORT_PREAMBLE;
 
-		if (txrate->flags & IEEE80211_TX_RC_USE_CTS_PROTECT)
+		if (mod_tx_prot == 1 && ieee80211_is_data(wh->frame_control))
+			tx_cmd->rate_protection_type[i] = USE_PROTECTION_RTS;
+		else if (mod_tx_prot == 2 && ieee80211_is_data(wh->frame_control))
+			tx_cmd->rate_protection_type[i] = USE_PROTECTION_CTS2SELF;
+		else if (txrate->flags & IEEE80211_TX_RC_USE_CTS_PROTECT)
 			tx_cmd->rate_protection_type[i] = USE_PROTECTION_CTS2SELF;
 		else if (txrate->flags & IEEE80211_TX_RC_USE_RTS_CTS)
 			tx_cmd->rate_protection_type[i] = USE_PROTECTION_RTS;
@@ -5775,24 +5787,15 @@ static int sv6160_txq_refill(struct sv6160_softc *sc)
 
 	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
 		u32 fw_queue = sv6160_tx_queue_map(ac);
-		/* One frame per free descriptor, deliberately.
-		 *
-		 * The obvious thing is to stage BATCH_MAX frames per descriptor
-		 * so the TX batching has something to work with.  Measured, that
-		 * is worse: the chip flow-controls on how much is pushed at once,
-		 * so a big descriptor is far less efficient per byte and takes
-		 * proportionally longer to complete.
-		 *
-		 *   2009 bytes per descriptor -> 277 us of write, 4 ms to
-		 *     complete, 757-809 kB/s
-		 *   7433 bytes per descriptor -> 6233 us of write, 13 ms to
-		 *     complete, 609-636 kB/s
-		 *
-		 * i.e. 7.25 MB/s per byte written in small pieces against
-		 * 1.19 MB/s in large ones.  Feeding this chip little and often
-		 * beats feeding it in bulk. */
 		int batch = clamp(mod_tx_batch, 1, SV6160_TX_BATCH_MAX);
-		int budget = sv6160_tx_free_descs(sc, fw_queue) * batch;
+		int budget;
+
+		/* Pull at most ONE batch for the highest-priority AC that has
+		 * a free descriptor so sc->tx_queue never stages multiple
+		 * descriptors ahead of mac80211's FQ-CoDel queues. */
+		if (sv6160_tx_free_descs(sc, fw_queue) <= 0)
+			continue;
+		budget = batch;
 
 		while (budget-- > 0) {
 			struct ieee80211_txq *txq;
@@ -5829,6 +5832,8 @@ static int sv6160_txq_refill(struct sv6160_softc *sc)
 			skb_queue_tail(&sc->tx_queue, skb);
 			moved++;
 		}
+		if (moved)
+			break;
 	}
 
 	sc->txs_txq_pulled += moved;
@@ -7302,6 +7307,35 @@ static int sv6160_debugfs_tx_tokens_show(struct seq_file *s, void *data)
 DEFINE_SHOW_ATTRIBUTE(sv6160_debugfs_tx_tokens);
 
 
+static ssize_t sv6160_debugfs_fwpoke_write(struct file *file,
+					   const char __user *ubuf,
+					   size_t count, loff_t *ppos)
+{
+	struct sv6160_softc *sc = file->private_data;
+	char buf[64], *eq;
+	u32 addr, val;
+	size_t n = min(count, sizeof(buf) - 1);
+
+	if (copy_from_user(buf, ubuf, n))
+		return -EFAULT;
+	buf[n] = '\0';
+	eq = strchr(buf, '=');
+	if (!eq)
+		return -EINVAL;
+	*eq = '\0';
+	if (kstrtou32(strim(buf), 0, &addr) ||
+	    kstrtou32(strim(eq + 1), 0, &val))
+		return -EINVAL;
+	sv6160_rpu_fw_poke(sc, addr, val);
+	return count;
+}
+
+static const struct file_operations sv6160_debugfs_fwpoke_fops = {
+	.owner = THIS_MODULE,
+	.open  = simple_open,
+	.write = sv6160_debugfs_fwpoke_write,
+};
+
 static void sv6160_debugfs_init(struct sv6160_softc *sc)
 {
 	struct dentry *dir;
@@ -7326,6 +7360,8 @@ static void sv6160_debugfs_init(struct sv6160_softc *sc)
 			    &sv6160_debugfs_rx_stats_fops);
 	debugfs_create_file("recover", 0200, dir, sc,
 			    &sv6160_debugfs_recover_fops);
+	debugfs_create_file("fwpoke", 0200, dir, sc,
+			    &sv6160_debugfs_fwpoke_fops);
 }
 
 int sv6160_core_init(struct sv6160_softc *sc)
